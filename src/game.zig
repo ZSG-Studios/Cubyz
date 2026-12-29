@@ -115,6 +115,17 @@ pub const player = struct { // MARK: player
 
 	fn loadFrom(zon: ZonElement) !void {
 		try super.loadFrom(id, zon, .client, undefined);
+		eye = .{};
+		onGround = false;
+		jumpCooldown = 0;
+		jumpCoyote = 0;
+		crouching = false;
+		crouchPerc = 0;
+		outerBoundingBoxExtent = standingBoundingBoxExtent;
+		outerBoundingBox = .{.min = -standingBoundingBoxExtent, .max = standingBoundingBoxExtent};
+		isFlying.store(false, .monotonic);
+		isGhost.store(false, .monotonic);
+		hyperSpeed.store(false, .monotonic);
 	}
 
 	pub fn setPosBlocking(newPos: Vec3d) void {
@@ -270,6 +281,7 @@ pub const World = struct { // MARK: World
 	dayTime: DayTime = .{},
 	connected: bool = true,
 	paused: bool = true,
+	loading: bool = true,
 	blockPalette: *assets.Palette = undefined,
 	itemPalette: *assets.Palette = undefined,
 	proceduralItemPalette: *assets.Palette = undefined,
@@ -286,8 +298,10 @@ pub const World = struct { // MARK: World
 		main.heap.allocators.createWorldArena();
 		errdefer main.heap.allocators.destroyWorldArena();
 
+		// The receive thread updates both restartCounter and shouldReload under this lock.
+		self.conn.mutex.lock();
+		const expectedRestartCounter = self.conn.restartCounter;
 		self.conn.handShakeState.store(if (self.shouldReload) .reload else .start, .monotonic);
-
 		self.* = .{
 			.conn = self.conn,
 			.manager = self.manager,
@@ -295,13 +309,19 @@ pub const World = struct { // MARK: World
 			.milliTime = main.timestamp().toMilliseconds(),
 		};
 
-		return try network.protocols.handshake.clientSide(self.conn, settings.playerName);
+		self.conn.mutex.unlock();
+		return try network.protocols.handshake.clientSide(self.conn, settings.playerName, expectedRestartCounter);
 	}
 
 	pub fn init(self: *World, ip: []const u8, manager: *ConnectionManager) !ZonElement {
+		self.shouldReload = false;
 		self.conn = try Connection.init(manager, ip, null);
-		errdefer self.conn.deinit();
 		self.manager = manager;
+		return self.waitForHandshake();
+	}
+
+	pub fn waitForHandshake(self: *World) !ZonElement {
+		errdefer self.conn.deinit();
 		while (true) {
 			return self.connect() catch |err| switch (err) {
 				error.RestartAgain => {
@@ -313,18 +333,9 @@ pub const World = struct { // MARK: World
 		}
 	}
 
-	pub fn @"continue"(self: *World) !void {
-		try self.finishHandshake(try self.connect());
-	}
-
 	pub fn deinit(self: *World) void {
-		if (main.server.world != null) {
-			main.server.stop(.stopAndWait);
-		}
-
-		if (main.settings.launch_config.vulkanTestingMode) {
-			graphics.vulkan.waitForDeviceToFinish();
-		}
+		main.gui.closeAll();
+		main.server.stop(.stopAndWait);
 
 		self.conn.deinit();
 
@@ -333,16 +344,20 @@ pub const World = struct { // MARK: World
 		self.manager.deinit();
 	}
 	pub fn pause(self: *World) void {
+		// Retire draws that reference the outgoing world's resources.
+		graphics.vulkan.waitForDeviceToFinish();
 		main.threadPool.pause();
 		defer main.threadPool.@"continue"();
 		defer main.threadPool.updateTaskPriority();
 
 		self.paused = true;
+		// Repeated input and world-edit selections only apply to the outgoing world.
+		nextBlockPlaceTime = null;
+		nextBlockBreakTime = null;
+		player.selectionPosition1 = null;
+		player.selectionPosition2 = null;
 
-		// TODO: Close all world related guis.
-		main.gui.inventory.deinit();
-		main.gui.deinit();
-		main.gui.init();
+		main.gui.resetWorld();
 		player.inventory.deinit(main.globalAllocator);
 		main.sync.client.reset();
 
@@ -362,11 +377,20 @@ pub const World = struct { // MARK: World
 		main.heap.allocators.destroyWorldArena();
 	}
 
+	/// Release the pending handoff without destroying the caller-owned connection manager.
+	pub fn abortHandshake(self: *World) void {
+		self.connected = false;
+		self.manager.world = null;
+		main.game.world = null;
+		network.protocols.handshake.signalLoadedAssets(self.conn, false);
+		self.conn.deinit();
+		main.heap.allocators.destroyWorldArena();
+	}
+
 	pub fn finishHandshake(self: *World, zon: ZonElement) !void {
 		self.conn.manager.world = self;
 		main.game.world = self;
-		errdefer main.heap.allocators.destroyWorldArena();
-		errdefer self.conn.deinit();
+		errdefer self.abortHandshake();
 		self.itemDrops.init(main.globalAllocator);
 		errdefer self.itemDrops.deinit();
 
@@ -387,21 +411,30 @@ pub const World = struct { // MARK: World
 		const path = main.stackAllocator.print("{s}/serverAssets", .{main.files.cubyzDirStr()});
 		defer main.stackAllocator.free(path);
 		try assets.loadWorldAssets(path, self.blockPalette, self.itemPalette, self.proceduralItemPalette, self.biomePalette, self.entityModelPalette, self.entityComponentPalette);
-		player.id = @fromBackingInt(zon.get(u32, "player_id") orelse @backingInt(main.entity.Entity.noValue));
+		errdefer assets.unloadAssets();
+		player.id = @fromBackingInt(zon.get(u32, "player_id") orelse return error.MissingPlayerId);
+		if (player.id == .noValue) return error.MissingPlayerId;
 		player.inventory = ClientInventory.init(main.globalAllocator, player.inventorySize, .serverShared, .{.playerInventory = player.id}, .{});
+		errdefer {
+			self.connected = false;
+			player.inventory.deinit(main.globalAllocator);
+			main.sync.client.reset();
+			player.super.deinit(.client);
+			main.entity.client.clear();
+			main.systems.client.clear();
+		}
 		self.playerBiome = .init(main.server.terrain.biomes.getPlaceholderBiome());
-		main.audio.setMusic(self.playerBiome.raw.preferredMusic);
 
-		main.window.setMouseGrabbed(true);
 		main.blocks.meshes.generateTextureArray();
 		main.particles.particle_manager.generateTextureArray();
 		main.models.uploadModels();
 		main.entity_model.loadModelsAndTexture();
 
 		try player.loadFrom(zon.getChild("player"));
-		main.network.protocols.handshake.signalLoadedAssets();
-
+		main.audio.setMusic(self.playerBiome.raw.preferredMusic);
+		main.window.setMouseGrabbed(false);
 		self.paused = false;
+		main.network.protocols.handshake.signalLoadedAssets(self.conn, true);
 	}
 
 	pub fn update(self: *World, deltaTime: f64) void {
@@ -620,9 +653,14 @@ pub fn getBlockWithSide(comptime side: main.sync.Side, x: i32, y: i32, z: i32) ?
 	}
 }
 
+pub fn isLoading() bool {
+	return if (world) |w| w.loading else main.gui.windowlist.connecting.isOpeningWorld();
+}
+
 pub fn update(deltaTime: f64) void { // MARK: update()
 	if (world.?.shouldRestart.load(.acquire)) {
 		restart();
+		return;
 	}
 	main.sync.client.update() catch |err| {
 		std.log.err("Got error while processing server sync commands: {s}. Disconnecting", .{@errorName(err)});
@@ -630,6 +668,12 @@ pub fn update(deltaTime: f64) void { // MARK: update()
 		return;
 	};
 
+	// Keep the simulation connected while the render thread prepares nearby
+	// chunks. Don't move the player or apply inputs in an incomplete world.
+	if (world.?.loading) {
+		world.?.update(deltaTime);
+		return;
+	}
 	physics.calculateVolumeProperties(.client, &player.volumeProperties, player.super.pos, player.outerBoundingBox, physics.playerAirTerminalVelocity);
 	if (player.isFlying.load(.monotonic)) {
 		player.friction = .{.current = 20, .mobile = 20};
@@ -857,28 +901,10 @@ pub fn update(deltaTime: f64) void { // MARK: update()
 }
 pub fn restart() void {
 	if (world) |_world| {
+		main.window.setMouseGrabbed(false);
 		_world.pause();
-
-		while (true) {
-			network.protocols.reload.informServerOfRestart(_world.conn);
-
-			_world.@"continue"() catch |err| switch (err) {
-				error.RestartAgain => {
-					std.log.warn("Server restarted multiple times", .{});
-					continue;
-				},
-				else => {
-					std.log.err("Encountered error while opening world: {s}", .{@errorName(err)});
-					main.gui.windowlist.notification.raiseNotification("Encountered error while opening world: {s}", .{@errorName(err)});
-					world = null;
-
-					main.gui.openWindow("main");
-					return;
-				},
-			};
-
-			break;
-		}
-		main.gui.openHud();
+		world = null;
+		_world.manager.world = null;
+		main.gui.windowlist.connecting.restart(_world.manager);
 	}
 }

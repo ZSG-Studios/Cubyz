@@ -22,6 +22,8 @@ pub var scrollOffsetInteger: i32 = 0;
 var scrollOffsetFraction: f32 = 0;
 var windowWidth: u31 = 1280;
 var windowHeight: u31 = 720;
+var framebufferResized = false;
+var frameTimer: ?*anyopaque = null;
 
 pub const gamepad = struct { // MARK: gamepad
 	pub var gamepadState: std.AutoHashMap(c_int, *c.GLFWgamepadstate) = undefined;
@@ -470,6 +472,11 @@ pub const Key = struct { // MARK: Key
 	}
 
 	fn setPressed(self: *Key, newPressed: bool, isGrabbed: bool, mods: Modifiers, textKeyPressedInTextField: bool) void {
+		if (newPressed and main.game.isLoading() and self.notifyRequirement != .inMenu and
+			self != main.keyboard.key("escape") and self != main.keyboard.key("fullscreen"))
+		{
+			return;
+		}
 		if (self.isToggling == .yes) {
 			if (newPressed) {
 				self.pressed = !self.pressed;
@@ -490,6 +497,7 @@ pub const Key = struct { // MARK: Key
 	}
 
 	fn action(self: *Key, typ: enum { press, release, repeat }, isGrabbed: bool, mods: Modifiers, textKeyPressedInTextField: bool) void {
+		if (typ == .repeat and main.game.isLoading()) return;
 		if (typ == .press) self.grabbedOnPress = isGrabbed;
 		if (!self.notifyRequirement.met(self.grabbedOnPress)) return;
 		if (!self.requiredModifiers.satisfiedBy(mods)) return;
@@ -553,12 +561,9 @@ pub const glfw_callbacks = struct { // MARK: glfw_callbacks
 	}
 
 	pub fn framebufferSize(_: ?*c.GLFWwindow, newWidth: c_int, newHeight: c_int) callconv(.c) void {
-		std.log.info("Framebuffer: {}, {}", .{newWidth, newHeight});
 		width = @intCast(newWidth);
 		height = @intCast(newHeight);
-		main.renderer.updateViewport(width, height);
-		main.gui.updateGuiScale();
-		main.gui.updateWindowPositions();
+		framebufferResized = true;
 	}
 
 	pub fn windowSize(_: ?*c.GLFWwindow, newWidth: c_int, newHeight: c_int) callconv(.c) void {
@@ -574,6 +579,7 @@ pub const glfw_callbacks = struct { // MARK: glfw_callbacks
 	var currentPos: Vec2f = Vec2f{0, 0};
 	var ignoreDataAfterRecentGrab: bool = true;
 	fn cursorPosition(_: ?*c.GLFWwindow, x: f64, y: f64) callconv(.c) void {
+		if (windowWidth == 0 or windowHeight == 0 or width == 0 or height == 0) return;
 		const newPos = Vec2f{
 			@floatCast(x*@as(f64, width)/@as(f64, windowWidth)),
 			@floatCast(y*@as(f64, height)/@as(f64, windowHeight)),
@@ -623,37 +629,6 @@ pub const glfw_callbacks = struct { // MARK: glfw_callbacks
 		scrollOffsetFraction += @floatCast(yOffset);
 		scrollOffsetInteger += @round(scrollOffsetFraction);
 		scrollOffsetFraction -= @round(scrollOffsetFraction);
-	}
-	fn glDebugOutput(source: c_uint, typ: c_uint, _: c_uint, severity: c_uint, length: c_int, message: [*c]const u8, _: ?*const anyopaque) callconv(.c) void {
-		const sourceString: []const u8 = switch (source) {
-			c.GL_DEBUG_SOURCE_API => "API",
-			c.GL_DEBUG_SOURCE_APPLICATION => "Application",
-			c.GL_DEBUG_SOURCE_OTHER => "Other",
-			c.GL_DEBUG_SOURCE_SHADER_COMPILER => "Shader Compiler",
-			c.GL_DEBUG_SOURCE_THIRD_PARTY => "Third Party",
-			c.GL_DEBUG_SOURCE_WINDOW_SYSTEM => "Window System",
-			else => "Unknown",
-		};
-		const typeString: []const u8 = switch (typ) {
-			c.GL_DEBUG_TYPE_DEPRECATED_BEHAVIOR => "deprecated behavior",
-			c.GL_DEBUG_TYPE_ERROR => "error",
-			c.GL_DEBUG_TYPE_MARKER => return,
-			c.GL_DEBUG_TYPE_OTHER => return,
-			c.GL_DEBUG_TYPE_PERFORMANCE => "performance",
-			c.GL_DEBUG_TYPE_POP_GROUP => return,
-			c.GL_DEBUG_TYPE_PORTABILITY => "portability",
-			c.GL_DEBUG_TYPE_PUSH_GROUP => return,
-			c.GL_DEBUG_TYPE_UNDEFINED_BEHAVIOR => "undefined behavior",
-			else => "unknown",
-		};
-		switch (severity) {
-			c.GL_DEBUG_SEVERITY_HIGH => {
-				std.log.err("OpenGL {s} {s}: {s}", .{sourceString, typeString, message[0..@intCast(length)]});
-			},
-			else => {
-				std.log.warn("OpenGL {s} {s}: {s}", .{sourceString, typeString, message[0..@intCast(length)]});
-			},
-		}
 	}
 };
 
@@ -721,11 +696,7 @@ pub fn getWindowSize() Vec2f {
 }
 
 pub fn reloadSettings() void {
-	if (settings.launch_config.vulkanTestingMode) {
-		vulkan.SwapChain.setVsync(main.settings.vsync);
-	} else {
-		c.glfwSwapInterval(@intFromBool(main.settings.vsync));
-	}
+	vulkan.SwapChain.setVsync(main.settings.vsync);
 }
 
 pub fn getClipboardString() []const u8 {
@@ -755,60 +726,50 @@ pub fn init() void { // MARK: init()
 	}
 
 	if (c.glfwVulkanSupported() == c.GLFW_FALSE) {
-		std.log.err("Vulkan is not supported. Please update your drivers if you want to keep playing Cubyz in the future.", .{});
-	} else blk: {
-		c.glfwWindowHint(c.GLFW_CLIENT_API, c.GLFW_NO_API);
-		c.glfwWindowHint(c.GLFW_VISIBLE, @intFromBool(main.settings.launch_config.vulkanTestingMode));
-		window = c.glfwCreateWindow(width, height, windowTitle, null, null) orelse @panic("Failed to create GLFW window");
-		vulkan.init(window) catch |err| {
-			std.log.err("Error while initializing Vulkan: {s} This may be a driver issue. Please update your drivers if you want to keep playing Cubyz in the future.", .{@errorName(err)});
-			c.glfwDestroyWindow(window);
-			break :blk;
-		};
-		if (!settings.launch_config.vulkanTestingMode) {
-			c.glfwDestroyWindow(window);
-			vulkan.deinit();
-		}
+		c.glfwTerminate();
+		@panic("Cubyz requires Vulkan. Check your graphics driver and Vulkan installation.");
 	}
-
-	if (!settings.launch_config.vulkanTestingMode) {
-		c.glfwWindowHint(c.GLFW_CLIENT_API, c.GLFW_OPENGL_API);
-		c.glfwWindowHint(c.GLFW_VISIBLE, c.GLFW_TRUE);
-		c.glfwWindowHint(c.GLFW_OPENGL_DEBUG_CONTEXT, 1);
-		c.glfwWindowHint(c.GLFW_CONTEXT_VERSION_MAJOR, 4);
-		c.glfwWindowHint(c.GLFW_CONTEXT_VERSION_MINOR, 6);
-
-		window = c.glfwCreateWindow(width, height, windowTitle, null, null) orelse @panic("Failed to create GLFW window");
-	}
+	c.glfwWindowHint(c.GLFW_CLIENT_API, c.GLFW_NO_API);
+	window = c.glfwCreateWindow(width, height, windowTitle, null, null) orelse @panic("Failed to create GLFW window");
+	vulkan.init(window) catch |err| {
+		c.glfwDestroyWindow(window);
+		c.glfwTerminate();
+		std.debug.panic("Vulkan initialization failed: {s}", .{@errorName(err)});
+	};
 
 	initContentScale();
 	initIcon();
-	glfw_callbacks.init();
-
-	if (!settings.launch_config.vulkanTestingMode) {
-		c.glfwMakeContextCurrent(window);
-
-		if (c.gladLoadGL(c.glfwGetProcAddress) == 0) {
-			@panic("Failed to load OpenGL functions from GLAD");
-		}
-		c.glClipControl(c.GL_UPPER_LEFT, c.GL_ZERO_TO_ONE);
-	}
 	reloadSettings();
-
-	if (!settings.launch_config.vulkanTestingMode) {
-		c.glEnable(c.GL_DEBUG_OUTPUT);
-		c.glEnable(c.GL_DEBUG_OUTPUT_SYNCHRONOUS);
-		c.glDebugMessageCallback(glfw_callbacks.glDebugOutput, null);
-		c.glDebugMessageControl(c.GL_DONT_CARE, c.GL_DONT_CARE, c.GL_DONT_CARE, 0, null, c.GL_TRUE);
-	}
 	gamepad.init();
+	if (builtin.target.os.tag == .windows) {
+		frameTimer = c.CreateWaitableTimerExW(null, null, c.CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, c.SYNCHRONIZE | c.TIMER_MODIFY_STATE);
+	}
+}
+
+// Pipeline creation happens on the window thread. Let the OS service the
+// window between compilations, before input can touch the unfinished GUI.
+var starting = true;
+
+pub fn pollStartupEvents() void {
+	if (starting) c.glfwPollEvents();
+}
+
+pub fn startEvents() void {
+	pollStartupEvents();
+	starting = false;
+	initContentScale();
+	glfw_callbacks.init();
+	framebufferResized = true;
+	applyFramebufferSize();
 }
 
 pub fn deinit() void {
-	gamepad.deinit();
-	if (settings.launch_config.vulkanTestingMode) {
-		vulkan.deinit();
+	if (builtin.target.os.tag == .windows and frameTimer != null) {
+		_ = c.CloseHandle(frameTimer);
+		frameTimer = null;
 	}
+	gamepad.deinit();
+	vulkan.deinit();
 	c.glfwDestroyWindow(window);
 	c.glfwTerminate();
 }
@@ -846,10 +807,43 @@ fn setCursorVisible(visible: bool) void {
 	}
 }
 
+pub fn waitForFrame(start: std.Io.Timestamp, fpsCap: u32) void {
+	if (fpsCap == 0) return;
+	const target = start.addDuration(.fromNanoseconds(std.time.ns_per_s/fpsCap));
+	const remaining = main.timestamp().durationTo(target);
+	if (remaining.nanoseconds <= 0) return;
+	if (builtin.target.os.tag == .windows and frameTimer != null) {
+		// Sleep until just before the deadline. Windows relative times are negative, in 100 ns units.
+		const sleep = remaining.nanoseconds - 500*std.time.ns_per_us;
+		if (sleep >= 100) {
+			const due: c.LARGE_INTEGER = .{.QuadPart = @intCast(@divTrunc(-sleep, 100))};
+			if (c.SetWaitableTimer(frameTimer, &due, 0, null, null, 0) == 0 or c.WaitForSingleObject(frameTimer, c.INFINITE) != c.WAIT_OBJECT_0) {
+				main.io.sleep(remaining, .awake) catch {};
+				return;
+			}
+		}
+		while (main.timestamp().nanoseconds < target.nanoseconds) std.atomic.spinLoopHint();
+	} else {
+		main.io.sleep(remaining, .awake) catch {};
+	}
+}
+
+// A single poll can deliver many sizes. Only allocate attachments for the final one.
+fn applyFramebufferSize() void {
+	if (!framebufferResized or width == 0 or height == 0 or c.glfwGetWindowAttrib(window, c.GLFW_ICONIFIED) == c.GLFW_TRUE) return;
+	framebufferResized = false;
+	std.log.info("Framebuffer: {}, {}", .{width, height});
+	vulkan.SwapChain.requestResize();
+	main.renderer.updateViewport(width, height);
+	main.gui.updateGuiScale();
+	main.gui.updateWindowPositions();
+}
+
 pub fn handleEvents(deltaTime: f64) void {
 	scrollOffset = 0;
 	scrollOffsetInteger = 0;
 	c.glfwPollEvents();
+	applyFramebufferSize();
 	gamepad.update(deltaTime);
 	glfw_callbacks.applyCursorPositionChanges();
 }

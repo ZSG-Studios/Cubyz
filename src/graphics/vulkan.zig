@@ -65,11 +65,10 @@ const VkResultEnum = enum(c_int) { // MARK: VkResultEnum
 
 pub fn checkResult(result: c.VkResult) void {
 	const resultEnum = std.enums.fromInt(VkResultEnum, result) orelse {
-		std.log.err("Encountered a vulkan error with unknown error code {}", .{result});
-		return;
+		std.debug.panic("Unknown Vulkan error code {}", .{result});
 	};
 	if (resultEnum == .VK_SUCCESS) return;
-	std.log.err("Encountered a vulkan error: {s}", .{@tagName(resultEnum)});
+	std.debug.panic("Vulkan call failed: {s}", .{@tagName(resultEnum)});
 }
 
 pub fn checkResultErr(result: c.VkResult) !void {
@@ -193,8 +192,8 @@ pub fn init(window: ?*c.GLFWwindow) !void {
 
 pub fn deinit() void {
 	gpu_garbage_collection.deinit();
-	gpu_allocator.deinit();
 	upload.deinit();
+	gpu_allocator.deinit();
 	SwapChain.globalDeinit();
 	c.vkDestroyDevice(device, null);
 	c.vkDestroySurfaceKHR(instance, surface, null);
@@ -204,9 +203,7 @@ pub fn deinit() void {
 // MARK: Utility
 
 pub fn waitForDeviceToFinish() void {
-	if (main.settings.launch_config.vulkanTestingMode) {
-		checkResult(c.vkDeviceWaitIdle(device));
-	}
+	checkResult(c.vkDeviceWaitIdle(device));
 }
 
 // MARK: Instance
@@ -352,6 +349,7 @@ const deviceFeatures: DeviceFeatures = .{
 	.v10 = .{
 		// needed for indirect chunk rendering
 		.multiDrawIndirect = c.VK_TRUE,
+		.drawIndirectFirstInstance = c.VK_TRUE,
 		.vertexPipelineStoresAndAtomics = c.VK_TRUE,
 		.fragmentStoresAndAtomics = c.VK_TRUE,
 		// needed for colored glass
@@ -360,7 +358,7 @@ const deviceFeatures: DeviceFeatures = .{
 		.depthClamp = c.VK_TRUE,
 	},
 	.v11 = .{
-		// Allows accessing gl_BaseVertex
+		// Allows accessing gl_BaseInstance
 		.shaderDrawParameters = c.VK_TRUE,
 	},
 	.v12 = .{},
@@ -425,6 +423,13 @@ fn checkDeviceExtensionSupport(dev: c.VkPhysicalDevice) bool {
 }
 
 fn getDeviceScore(dev: c.VkPhysicalDevice) f32 {
+	var baseProperties: c.VkPhysicalDeviceProperties = undefined;
+	c.vkGetPhysicalDeviceProperties(dev, &baseProperties);
+	// We issue core dynamic rendering, synchronization2 and copy2 commands.
+	if (baseProperties.apiVersion < c.VK_API_VERSION_1_3) {
+		std.log.warn("Rejecting device {s}: Vulkan 1.3 required", .{@as([*:0]const u8, @ptrCast(&baseProperties.deviceName))});
+		return 0;
+	}
 	const properties: DeviceProperties = .getFromDevice(dev);
 	const features: DeviceFeatures = .getFromDevice(dev);
 	std.log.debug("Device: {s}", .{@as([*:0]const u8, @ptrCast(&properties.v10.deviceName))});
@@ -599,56 +604,43 @@ pub const Fence = struct { // MARK: Fence
 
 pub const upload = struct { // MARK: upload
 	var commands: main.graphics.CommandBuffer = undefined;
-	const frameCount = 3;
+	// Uploads can start before the next image is acquired. Keep one spare pool
+	// so beginRender has waited for the previous user's frame fence before reuse.
+	const frameCount = frames.len + 1;
 	var pools: [frameCount]CommandArena = undefined;
-	var fences: [frameCount]Fence = undefined;
+	var staging: [frameCount]Buffer.StagingArena = @splat(.{});
 	var activePool: usize = 0;
 
 	fn init() void {
-		for (0..frameCount) |i| {
-			pools[i] = .init();
-			fences[i] = .init(true);
-		}
-		fences[activePool].waitAndReset();
-		commands = pools[activePool].createBuffer();
-		commands.beginRecording(0);
+		for (&pools) |*pool| pool.* = .init();
+		beginRecording();
 	}
 
 	fn deinit() void {
-		for (0..frameCount) |i| {
-			pools[i].deinit();
-			fences[i].privateDeinit();
-		}
+		for (&pools) |*pool| pool.deinit();
+		for (&staging) |*arena| arena.deinit();
 	}
 
-	pub fn submitCommands() void {
-		commands.endRecording();
-		commands.submit(graphicsQueue, &.{}, &.{}, &.{}, null);
-
+	fn beginRecording() void {
 		commands = pools[activePool].createBuffer();
-		commands.beginRecording(0);
+		commands.beginRecording(c.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
 	}
 
 	pub fn commandBuffer() main.graphics.CommandBuffer {
+		Buffer.flushUploads();
 		return commands;
 	}
 
 	fn changeFrame() void {
-		commands.endRecording();
-		commands.submit(graphicsQueue, &.{}, &.{}, &.{}, fences[activePool].handle);
-
 		activePool = (activePool + 1)%frameCount;
-		fences[activePool].waitAndReset();
 		pools[activePool].reset();
-
-		commands = pools[activePool].createBuffer();
-		commands.beginRecording(0);
+		staging[activePool].reset();
+		beginRecording();
 	}
 };
 
 pub const Frame = struct { // MARK: Frame
 	fence: Fence = undefined,
-	uploadFence: Fence = undefined,
 	swapChainImage: c.VkImage = undefined,
 	swapChainImageView: c.VkImageView = undefined,
 
@@ -663,7 +655,6 @@ pub const Frame = struct { // MARK: Frame
 	pub fn init() Frame {
 		return .{
 			.fence = .init(true),
-			.uploadFence = .init(true),
 			.swapChainImage = undefined,
 			.swapChainImageView = undefined,
 			.commandArena = .init(),
@@ -675,7 +666,6 @@ pub const Frame = struct { // MARK: Frame
 
 	pub fn deinit(self: Frame) void {
 		self.fence.privateDeinit();
-		self.uploadFence.privateDeinit();
 		self.commandArena.deinit();
 	}
 
@@ -718,20 +708,13 @@ pub const Frame = struct { // MARK: Frame
 		imageAvailable: ?Semaphore = null,
 		renderFinished: ?Semaphore = null,
 		transitionToPresent: bool = false,
+		guiRenderingEnded: bool = false,
 	};
 	pub fn endRender(self: Frame, options: EndRenderOptions) void {
-		upload.submitCommands();
-
+		Buffer.flushUploads();
+		upload.commands.endRecording();
 		self.renderCommands.endRecording();
-		self.renderCommands.submit(
-			graphicsQueue,
-			&.{},
-			&.{},
-			&.{},
-			null,
-		);
-
-		self.guiCommands.endRendering();
+		if (!options.guiRenderingEnded) self.guiCommands.endRendering();
 		if (options.transitionToPresent) {
 			self.guiCommands.pipelineBarrier(.{.imageMemoryBarriers = &.{
 				.{
@@ -748,13 +731,31 @@ pub const Frame = struct { // MARK: Frame
 			}});
 		}
 		self.guiCommands.endRecording();
-		self.guiCommands.submit(
-			graphicsQueue,
-			if (options.imageAvailable) |semaphore| &.{semaphore.handle} else &.{},
-			if (options.imageAvailable != null) &.{c.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT} else &.{},
-			if (options.renderFinished) |renderFinished| &.{renderFinished.handle} else &.{},
-			self.fence.handle,
-		);
+		// Only the GUI touches the acquired image. Keep its semaphore wait
+		// separate so uploads and offscreen rendering can start immediately.
+		const commands = [_]c.VkCommandBuffer{upload.commands.handle, self.renderCommands.handle};
+		const waitStage: c.VkPipelineStageFlags = c.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+		const submits = [_]c.VkSubmitInfo{
+			.{
+				.sType = c.VK_STRUCTURE_TYPE_SUBMIT_INFO,
+				.commandBufferCount = commands.len,
+				.pCommandBuffers = &commands,
+			},
+			.{
+				.sType = c.VK_STRUCTURE_TYPE_SUBMIT_INFO,
+				.waitSemaphoreCount = @intFromBool(options.imageAvailable != null),
+				.pWaitSemaphores = if (options.imageAvailable) |*semaphore| &semaphore.handle else null,
+				.pWaitDstStageMask = &waitStage,
+				.commandBufferCount = 1,
+				.pCommandBuffers = &self.guiCommands.handle,
+				.signalSemaphoreCount = @intFromBool(options.renderFinished != null),
+				.pSignalSemaphores = if (options.renderFinished) |*semaphore| &semaphore.handle else null,
+			},
+		};
+		checkResult(c.vkQueueSubmit(graphicsQueue, submits.len, &submits, self.fence.handle));
+
+		// Panorama faces are submitted between screen frames and share the pool.
+		if (options.transitionToPresent) upload.changeFrame() else upload.beginRecording();
 	}
 };
 
@@ -766,13 +767,22 @@ pub const SwapChain = struct { // MARK: SwapChain
 	imageViews: []c.VkImageView,
 	renderFinished: []Semaphore,
 	imageAvailable: [frames.len]Semaphore,
-	extent: c.VkExtent2D,
+	config: Configuration,
 	currentImageIndex: u32,
+	suboptimal: bool,
 
 	pub var imageFormat: c.VkFormat = undefined;
-	var instance: *SwapChain = undefined;
+	var instance: ?*SwapChain = null;
 	var vsync: bool = undefined;
-	var requiresSwapChainRecreation: bool = false;
+	var state: enum { ready, check, outdated } = .outdated;
+
+	const Configuration = struct {
+		extent: c.VkExtent2D,
+		transform: c.VkSurfaceTransformFlagBitsKHR,
+		compositeAlpha: c.VkCompositeAlphaFlagBitsKHR,
+		presentMode: c.VkPresentModeKHR,
+		imageCount: u32,
+	};
 
 	const SupportDetails = struct {
 		capabilities: c.VkSurfaceCapabilitiesKHR,
@@ -792,22 +802,38 @@ pub const SwapChain = struct { // MARK: SwapChain
 			allocator.free(self.presentModes);
 		}
 
-		fn chooseFormat(self: SupportDetails) c.VkSurfaceFormatKHR {
-			for (self.formats) |format| {
-				if (format.format == c.VK_FORMAT_B8G8R8A8_UNORM and format.colorSpace == c.VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
-					return format;
+		fn chooseFormat(self: SupportDetails) c.VkFormat {
+			for ([_]c.VkFormat{c.VK_FORMAT_B8G8R8A8_UNORM, c.VK_FORMAT_R8G8B8A8_UNORM}) |preferred| {
+				for (self.formats) |format| {
+					if (format.colorSpace != c.VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) continue;
+					if (format.format == preferred or format.format == c.VK_FORMAT_UNDEFINED) return preferred;
 				}
 			}
-			@panic("Couldn't find swapchain format BGRA8 UNORM");
+			@panic("Couldn't find a compatible UNORM swapchain format");
 		}
 
-		fn chooseSwapPresentMode(self: SupportDetails) c.VkPresentModeKHR {
-			if (!vsync) {
-				for (self.presentModes) |presentMode| {
-					if (presentMode == c.VK_PRESENT_MODE_MAILBOX_KHR) return presentMode;
+		fn chooseSwapPresentMode(self: SupportDetails, sync: bool) c.VkPresentModeKHR {
+			if (!sync) {
+				for ([_]c.VkPresentModeKHR{c.VK_PRESENT_MODE_MAILBOX_KHR, c.VK_PRESENT_MODE_IMMEDIATE_KHR}) |mode| {
+					if (std.mem.indexOfScalar(c.VkPresentModeKHR, self.presentModes, mode) != null) return mode;
 				}
 			}
 			return c.VK_PRESENT_MODE_FIFO_KHR;
+		}
+
+		fn chooseImageCount(self: SupportDetails) u32 {
+			// Keep one image available for presentation while both frame slots are in use.
+			const count = @max(self.capabilities.minImageCount, frames.len + 1);
+			const limit = self.capabilities.maxImageCount;
+			return if (limit == 0) count else @min(count, limit);
+		}
+
+		fn chooseCompositeAlpha(self: SupportDetails) c.VkCompositeAlphaFlagBitsKHR {
+			const supported = self.capabilities.supportedCompositeAlpha;
+			if (supported & c.VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR != 0) return c.VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+			if (supported & c.VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR != 0) return c.VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
+			if (supported & c.VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR != 0) return c.VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
+			return c.VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR;
 		}
 
 		fn chooseSwapExtent(self: SupportDetails) c.VkExtent2D {
@@ -817,6 +843,7 @@ pub const SwapChain = struct { // MARK: SwapChain
 			var width: i32 = undefined;
 			var height: i32 = undefined;
 			c.glfwGetFramebufferSize(main.window.window, &width, &height);
+			if (width <= 0 or height <= 0) return .{};
 			return .{
 				.width = @min(self.capabilities.maxImageExtent.width, @max(self.capabilities.minImageExtent.width, @max(0, width))),
 				.height = @min(self.capabilities.maxImageExtent.height, @max(self.capabilities.minImageExtent.height, @max(0, height))),
@@ -855,47 +882,45 @@ pub const SwapChain = struct { // MARK: SwapChain
 			frame.* = .init();
 		}
 
-		SwapChain.instance = .init(null);
+		// Pipelines need the format even when startup is minimized.
+		const support = SupportDetails.init(main.stackAllocator, physicalDevice);
+		defer support.deinit(main.stackAllocator);
+		imageFormat = support.chooseFormat();
+		state = .outdated;
+		recreate(support);
 	}
 
 	fn globalDeinit() void {
-		SwapChain.instance.privateDeinit();
+		if (SwapChain.instance) |chain| chain.privateDeinit();
+		SwapChain.instance = null;
 		for (&frames) |frame| {
 			frame.deinit();
 		}
 	}
 
-	fn init(oldInstance: ?*SwapChain) *SwapChain {
+	fn init(oldInstance: ?*SwapChain, config: Configuration) ?*SwapChain {
 		var self: *SwapChain = main.globalAllocator.create(SwapChain);
-		const support = SupportDetails.init(main.stackAllocator, physicalDevice);
-		defer support.deinit(main.stackAllocator);
-
-		const surfaceFormat = support.chooseFormat();
-		imageFormat = surfaceFormat.format;
-
-		const presentMode = support.chooseSwapPresentMode();
-		self.extent = support.chooseSwapExtent();
-		std.log.info("Creating swapchain of size {}×{}", .{self.extent.width, self.extent.height});
-		const imageCount: u32 = @max(2, support.capabilities.minImageCount);
+		self.config = config;
+		self.suboptimal = false;
 
 		var createInfo: c.VkSwapchainCreateInfoKHR = .{
 			.sType = c.VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
 			.surface = surface,
-			.minImageCount = imageCount,
-			.imageFormat = surfaceFormat.format,
-			.imageColorSpace = surfaceFormat.colorSpace,
-			.imageExtent = self.extent,
+			.minImageCount = config.imageCount,
+			.imageFormat = imageFormat,
+			.imageColorSpace = c.VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
+			.imageExtent = config.extent,
 			.imageArrayLayers = 1,
 			.imageUsage = c.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
-			.preTransform = support.capabilities.currentTransform,
-			.compositeAlpha = c.VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
-			.presentMode = presentMode,
+			.preTransform = config.transform,
+			.compositeAlpha = config.compositeAlpha,
+			.presentMode = config.presentMode,
 			.clipped = c.VK_TRUE,
 			.oldSwapchain = if (oldInstance) |swapChain| swapChain.handle else null,
 		};
 		const queueFamilies = findQueueFamilies(physicalDevice);
-		if (queueFamilies.graphicsFamily.? != queueFamilies.presentFamily.?) {
-			const queueFamilyIndices = [_]u32{queueFamilies.graphicsFamily.?, queueFamilies.presentFamily.?};
+		const queueFamilyIndices = [_]u32{queueFamilies.graphicsFamily.?, queueFamilies.presentFamily.?};
+		if (queueFamilyIndices[0] != queueFamilyIndices[1]) {
 			createInfo.imageSharingMode = c.VK_SHARING_MODE_CONCURRENT;
 			createInfo.queueFamilyIndexCount = @intCast(queueFamilyIndices.len);
 			createInfo.pQueueFamilyIndices = &queueFamilyIndices;
@@ -903,11 +928,22 @@ pub const SwapChain = struct { // MARK: SwapChain
 			createInfo.imageSharingMode = c.VK_SHARING_MODE_EXCLUSIVE;
 		}
 
-		checkResult(c.vkCreateSwapchainKHR(device, &createInfo, null, &self.handle));
-		var newImageCount = imageCount;
+		const result = c.vkCreateSwapchainKHR(device, &createInfo, null, &self.handle);
+		if (result == c.VK_ERROR_OUT_OF_DATE_KHR) {
+			main.globalAllocator.destroy(self);
+			return null;
+		}
+		checkResult(result);
+		var newImageCount: u32 = undefined;
 		checkResult(c.vkGetSwapchainImagesKHR(device, self.handle, &newImageCount, null));
 		self.images = main.globalAllocator.alloc(c.VkImage, newImageCount);
 		checkResult(c.vkGetSwapchainImagesKHR(device, self.handle, &newImageCount, self.images.ptr));
+		const mode = switch (config.presentMode) {
+			c.VK_PRESENT_MODE_MAILBOX_KHR => "Mailbox",
+			c.VK_PRESENT_MODE_IMMEDIATE_KHR => "Immediate",
+			else => "FIFO",
+		};
+		std.log.info("Creating swapchain of size {}×{} with {} images ({s})", .{config.extent.width, config.extent.height, newImageCount, mode});
 
 		self.imageViews = main.globalAllocator.alloc(c.VkImageView, newImageCount);
 		for (0..self.images.len) |i| {
@@ -940,64 +976,122 @@ pub const SwapChain = struct { // MARK: SwapChain
 		main.globalAllocator.destroy(self);
 	}
 
-	fn recreate() void {
-		requiresSwapChainRecreation = false;
-		waitForDeviceToFinish();
-		gpu_garbage_collection.deferredFree(.{.swapChain = SwapChain.instance});
-		SwapChain.instance = .init(SwapChain.instance);
+	fn recreate(support: SupportDetails) void {
+		const config: Configuration = .{
+			.extent = support.chooseSwapExtent(),
+			.transform = support.capabilities.currentTransform,
+			.compositeAlpha = support.chooseCompositeAlpha(),
+			.presentMode = support.chooseSwapPresentMode(vsync),
+			.imageCount = support.chooseImageCount(),
+		};
+		if (config.extent.width == 0 or config.extent.height == 0) return;
+		const old = SwapChain.instance;
+		if (old) |chain| {
+			// OUT_OF_DATE requires a new swapchain even if its parameters match.
+			if (state == .check and std.meta.eql(chain.config, config)) {
+				state = .ready;
+				return;
+			}
+			waitForDeviceToFinish();
+		}
+		SwapChain.instance = .init(old, config);
+		state = if (SwapChain.instance == null) .outdated else .ready;
+		// Passing oldSwapchain retires it even if creation fails.
+		if (old) |chain| chain.privateDeinit();
 	}
 
-	fn beginRender() *Frame {
-		frames[frameIndex].fence.waitAndReset();
-		if (requiresSwapChainRecreation) {
-			recreate();
-		}
-		while (true) {
-			const result = c.vkAcquireNextImageKHR(device, SwapChain.instance.handle, c.UINT64_MAX, SwapChain.instance.imageAvailable[frameIndex].handle, null, &SwapChain.instance.currentImageIndex);
-			if (result != c.VK_ERROR_OUT_OF_DATE_KHR and result != c.VK_SUBOPTIMAL_KHR) {
-				checkResult(result);
-				break;
-			}
-			recreate();
-		}
+	pub fn requestResize() void {
+		if (state == .ready) state = .check;
+	}
 
-		frames[frameIndex].swapChainImage = SwapChain.instance.images[SwapChain.instance.currentImageIndex];
-		frames[frameIndex].swapChainImageView = SwapChain.instance.imageViews[SwapChain.instance.currentImageIndex];
-		frames[frameIndex].extent = SwapChain.instance.extent;
-		frames[frameIndex].beginRender();
-		return &frames[frameIndex];
+	fn handleSuboptimal(self: *SwapChain) void {
+		// Some drivers keep returning SUBOPTIMAL even at the preferred extent.
+		if (!self.suboptimal) requestResize();
+		self.suboptimal = true;
+	}
+
+	fn beginRender() ?*Frame {
+		if (state != .ready) {
+			const support = SupportDetails.init(main.stackAllocator, physicalDevice);
+			defer support.deinit(main.stackAllocator);
+			recreate(support);
+			if (state != .ready) return null;
+		}
+		const chain = SwapChain.instance orelse return null;
+		const frame = &frames[frameIndex];
+		// Wait before reusing the acquire semaphore. Reset only when we are
+		// committed to submitting work that will signal the fence again.
+		checkResult(c.vkWaitForFences(device, 1, &frame.fence.handle, c.VK_TRUE, c.UINT64_MAX));
+		const result = c.vkAcquireNextImageKHR(device, chain.handle, 100*std.time.ns_per_ms, chain.imageAvailable[frameIndex].handle, null, &chain.currentImageIndex);
+		switch (result) {
+			c.VK_ERROR_OUT_OF_DATE_KHR => {
+				state = .outdated;
+				return null;
+			},
+			c.VK_TIMEOUT, c.VK_NOT_READY => return null,
+			// SUBOPTIMAL still acquired an image and signaled its semaphore.
+			c.VK_SUBOPTIMAL_KHR => chain.handleSuboptimal(),
+			else => checkResult(result),
+		}
+		checkResult(c.vkResetFences(device, 1, &frame.fence.handle));
+		frame.swapChainImage = chain.images[chain.currentImageIndex];
+		frame.swapChainImageView = chain.imageViews[chain.currentImageIndex];
+		frame.extent = chain.config.extent;
+		frame.beginRender();
+		return frame;
 	}
 
 	fn endRender() void {
+		const chain = SwapChain.instance.?;
 		frames[frameIndex].endRender(.{
-			.imageAvailable = SwapChain.instance.imageAvailable[frameIndex],
-			.renderFinished = SwapChain.instance.renderFinished[SwapChain.instance.currentImageIndex],
+			.imageAvailable = chain.imageAvailable[frameIndex],
+			.renderFinished = chain.renderFinished[chain.currentImageIndex],
 			.transitionToPresent = true,
 		});
 
 		const presentInfo: c.VkPresentInfoKHR = .{
 			.sType = c.VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
 			.waitSemaphoreCount = 1,
-			.pWaitSemaphores = &SwapChain.instance.renderFinished[SwapChain.instance.currentImageIndex].handle,
+			.pWaitSemaphores = &chain.renderFinished[chain.currentImageIndex].handle,
 			.swapchainCount = 1,
-			.pSwapchains = &SwapChain.instance.handle,
-			.pImageIndices = &SwapChain.instance.currentImageIndex,
+			.pSwapchains = &chain.handle,
+			.pImageIndices = &chain.currentImageIndex,
 		};
 		const result = c.vkQueuePresentKHR(presentQueue, &presentInfo);
 		frameIndex = (frameIndex + 1)%frames.len;
-		upload.changeFrame();
-		if (result != c.VK_ERROR_OUT_OF_DATE_KHR and result != c.VK_SUBOPTIMAL_KHR) {
-			checkResult(result);
-		} else {
-			recreate();
+		switch (result) {
+			c.VK_ERROR_OUT_OF_DATE_KHR => state = .outdated,
+			c.VK_SUBOPTIMAL_KHR => chain.handleSuboptimal(),
+			else => checkResult(result),
 		}
 	}
 
 	pub fn setVsync(value: bool) void {
 		if (vsync != value) {
 			vsync = value;
-			requiresSwapChainRecreation = true;
+			requestResize();
 		}
+	}
+
+	test "VSync off prefers mailbox, then immediate, then FIFO" {
+		const modes = [_]c.VkPresentModeKHR{c.VK_PRESENT_MODE_FIFO_KHR, c.VK_PRESENT_MODE_IMMEDIATE_KHR, c.VK_PRESENT_MODE_MAILBOX_KHR};
+		var support: SupportDetails = .{.formats = &.{}, .capabilities = .{}, .presentModes = &modes};
+		try std.testing.expect(support.chooseSwapPresentMode(true) == c.VK_PRESENT_MODE_FIFO_KHR);
+		try std.testing.expect(support.chooseSwapPresentMode(false) == c.VK_PRESENT_MODE_MAILBOX_KHR);
+		support.presentModes = modes[0..2];
+		try std.testing.expect(support.chooseSwapPresentMode(false) == c.VK_PRESENT_MODE_IMMEDIATE_KHR);
+		support.presentModes = modes[0..1];
+		try std.testing.expect(support.chooseSwapPresentMode(false) == c.VK_PRESENT_MODE_FIFO_KHR);
+	}
+
+	test "swapchain image count respects surface limits including an unbounded maximum" {
+		var support: SupportDetails = .{.formats = &.{}, .presentModes = &.{}, .capabilities = .{.minImageCount = 2, .maxImageCount = 16}};
+		try std.testing.expectEqual(@as(u32, 3), support.chooseImageCount());
+		support.capabilities.maxImageCount = 2;
+		try std.testing.expectEqual(@as(u32, 2), support.chooseImageCount());
+		support.capabilities.maxImageCount = 0;
+		support.capabilities.minImageCount = 4;
+		try std.testing.expectEqual(@as(u32, 4), support.chooseImageCount());
 	}
 };
 
@@ -1047,7 +1141,7 @@ pub const CommandArena = struct { // MARK: CommandArena
 	}
 
 	fn reset(self: *CommandArena) void {
-		checkResult(c.vkResetCommandPool(device, self.handle, c.VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT));
+		checkResult(c.vkResetCommandPool(device, self.handle, 0));
 		self.currentBuffer = 0;
 	}
 };
@@ -1133,38 +1227,145 @@ pub const Buffer = struct { // MARK: Buffer
 		if (data.len == 0) return;
 		const staging = createStagingBuffer(data.len, .{});
 		@memcpy(staging.mapping, data);
-		self.uploadAndDestroyStaging(staging, offset);
+		self.uploadStaged(staging, offset);
 	}
 
 	pub const Staging = struct {
 		buffer: Buffer,
 		mapping: []u8,
+		offset: usize = 0,
+
+		fn flush(self: Staging) void {
+			checkResult(c.vmaFlushAllocation(gpu_allocator.handle, self.buffer.allocation, self.offset, self.mapping.len));
+		}
+
+		fn deinit(self: Staging) void {
+			c.vmaUnmapMemory(gpu_allocator.handle, self.buffer.allocation);
+			self.buffer.privateDeinit();
+		}
+	};
+
+	/// Each upload pool owns its mapped pages until the corresponding frame completes.
+	const StagingArena = struct {
+		const pageSize = 1024*1024;
+		pages: main.List(Staging) = .empty,
+		used: usize = 0,
+
+		fn deinit(self: *StagingArena) void {
+			for (self.pages.items) |page| page.deinit();
+			self.pages.deinit(main.globalAllocator);
+		}
+
+		fn reset(self: *StagingArena) void {
+			// Retain one normal page, not the peak allocation from loading a world.
+			while (self.pages.items.len > 1) self.pages.pop().deinit();
+			if (self.pages.items.len == 1 and self.pages.items[0].mapping.len > pageSize) self.pages.pop().deinit();
+			self.used = 0;
+		}
+
+		fn tryAlloc(self: *StagingArena, page: Staging, len: usize, alignment: usize, hostAlignment: usize) ?Staging {
+			const offset = std.mem.alignForward(usize, self.used, alignment);
+			if (offset > page.mapping.len or len > page.mapping.len - offset) return null;
+			if (@intFromPtr(page.mapping.ptr)%hostAlignment != 0) return null;
+			self.used = offset + len;
+			return .{.buffer = page.buffer, .mapping = page.mapping[offset..self.used], .offset = offset};
+		}
+
+		fn alloc(self: *StagingArena, len: usize, hostAlignment: usize) Staging {
+			// Noncoherent atoms constrain buffer offsets, not host addresses.
+			const atomSize: usize = @intCast(deviceProperties.v10.limits.nonCoherentAtomSize);
+			const alignment = @max(16, hostAlignment, atomSize);
+			if (self.pages.items.len != 0) {
+				const page = self.pages.items[self.pages.items.len - 1];
+				if (self.tryAlloc(page, len, alignment, hostAlignment)) |slice| return slice;
+			}
+
+			const capacity = @max(pageSize, len);
+			const buffer: Buffer = .init(capacity, .{.usage = c.VK_BUFFER_USAGE_TRANSFER_SRC_BIT, .hostAccessible = true, .alignment = alignment});
+			var gpuMemory: ?*anyopaque = undefined;
+			checkResult(c.vmaMapMemory(gpu_allocator.handle, buffer.allocation, &gpuMemory));
+			const mapping = @as([*]u8, @ptrCast(gpuMemory.?))[0..capacity];
+			self.pages.append(main.globalAllocator, .{.buffer = buffer, .mapping = mapping});
+			self.used = len;
+			return .{.buffer = buffer, .mapping = mapping[0..len]};
+		}
 	};
 
 	pub fn createStagingBuffer(len: usize, options: struct { alignment: usize = 0 }) Staging {
-		const stagingBuffer: Buffer = .init(len, .{.usage = c.VK_BUFFER_USAGE_TRANSFER_SRC_BIT, .hostAccessible = true, .alignment = options.alignment});
-		var gpuMemory: ?*anyopaque = undefined;
-		checkResult(c.vmaMapMemory(gpu_allocator.handle, stagingBuffer.allocation, &gpuMemory));
-		return .{
-			.buffer = stagingBuffer,
-			.mapping = @as([*]u8, @ptrCast(gpuMemory.?))[0..len],
-		};
+		return upload.staging[upload.activePool].alloc(len, @max(1, options.alignment));
 	}
 
-	pub fn uploadAndDestroyStaging(self: Buffer, staging: Staging, offset: usize) void {
-		c.vmaUnmapMemory(gpu_allocator.handle, staging.buffer.allocation);
-		upload.commands.copyBuffer(self, offset, staging.buffer, 0, staging.mapping.len*@sizeOf(@TypeOf(staging.mapping[0])));
-		staging.buffer.deferredDeinit();
-		upload.commands.pipelineBarrier(.{.bufferMemoryBarriers = &.{.{
-			.sType = c.VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
-			.srcStageMask = c.VK_PIPELINE_STAGE_2_COPY_BIT,
-			.srcAccessMask = c.VK_ACCESS_2_MEMORY_WRITE_BIT,
-			.dstStageMask = c.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | c.VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
-			.dstAccessMask = c.VK_ACCESS_2_MEMORY_READ_BIT,
-			.buffer = self.handle,
-			.offset = 0,
-			.size = c.VK_WHOLE_SIZE,
-		}}});
+	const Upload = struct {
+		source: Staging,
+		dest: Buffer,
+		offset: usize,
+
+		fn overlaps(self: Upload, other: Upload) bool {
+			return self.dest.handle == other.dest.handle and self.offset < other.offset + other.source.mapping.len and other.offset < self.offset + self.source.mapping.len;
+		}
+	};
+	var pending: [64]Upload = undefined;
+	var pendingCount: usize = 0;
+
+	test "staging slices respect alignment and overlapping destinations split batches" {
+		var bytes: [132]u8 align(64) = undefined;
+		const buffer = std.mem.zeroes(Buffer);
+		const page: Staging = .{.buffer = buffer, .mapping = bytes[4..]};
+		var arena: StagingArena = .{};
+		const first = arena.tryAlloc(page, 3, 64, 4).?;
+		try std.testing.expect(arena.tryAlloc(page, 65, 64, 4) == null);
+		const second = arena.tryAlloc(page, 64, 64, 4).?;
+		try std.testing.expect(first.offset == 0 and second.offset == 64);
+		try std.testing.expect(arena.tryAlloc(page, 1, 64, 4) == null);
+
+		const a: Upload = .{.source = first, .dest = buffer, .offset = 0};
+		const b: Upload = .{.source = second, .dest = buffer, .offset = 3};
+		try std.testing.expect(!a.overlaps(b) and !b.overlaps(a));
+		try std.testing.expect(a.overlaps(.{.source = second, .dest = buffer, .offset = 2}));
+	}
+
+	pub fn uploadStaged(self: Buffer, staging: Staging, offset: usize) void {
+		staging.flush();
+		const copy: Upload = .{.source = staging, .dest = self, .offset = offset};
+		// A second write to the same range needs an intervening dependency.
+		for (pending[0..pendingCount]) |previous| {
+			if (previous.overlaps(copy)) {
+				flushUploads();
+				break;
+			}
+		}
+		pending[pendingCount] = copy;
+		pendingCount += 1;
+		if (pendingCount == pending.len) flushUploads();
+	}
+
+	/// Batch consecutive independent copies before recording other upload commands.
+	fn flushUploads() void {
+		if (pendingCount == 0) return;
+		var barriers: [pending.len]c.VkBufferMemoryBarrier2 = undefined;
+		const batch = barriers[0..pendingCount];
+		for (batch, pending[0..pendingCount]) |*barrier, copy| {
+			barrier.* = .{
+				.sType = c.VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+				.srcStageMask = c.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+				.srcAccessMask = c.VK_ACCESS_2_MEMORY_WRITE_BIT,
+				.dstStageMask = c.VK_PIPELINE_STAGE_2_COPY_BIT,
+				.dstAccessMask = c.VK_ACCESS_2_TRANSFER_WRITE_BIT,
+				.buffer = copy.dest.handle,
+				.offset = copy.offset,
+				.size = copy.source.mapping.len,
+			};
+		}
+		upload.commands.pipelineBarrier(.{.bufferMemoryBarriers = batch});
+		for (batch, pending[0..pendingCount]) |*barrier, copy| {
+			upload.commands.copyBuffer(copy.dest, copy.offset, copy.source.buffer, copy.source.offset, copy.source.mapping.len);
+			barrier.srcStageMask = c.VK_PIPELINE_STAGE_2_COPY_BIT;
+			barrier.srcAccessMask = c.VK_ACCESS_2_TRANSFER_WRITE_BIT;
+			barrier.dstStageMask = c.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+			barrier.dstAccessMask = c.VK_ACCESS_2_MEMORY_READ_BIT | c.VK_ACCESS_2_MEMORY_WRITE_BIT;
+		}
+		upload.commands.pipelineBarrier(.{.bufferMemoryBarriers = batch});
+		pendingCount = 0;
 	}
 };
 
@@ -1275,9 +1476,9 @@ pub const Image = struct { // MARK: Image
 			.addressModeU = @backingInt(options.addressMode),
 			.addressModeV = @backingInt(options.addressMode),
 			.addressModeW = @backingInt(options.addressMode),
-			.mipLodBias = options.mipLodBias,
+			.mipLodBias = std.math.clamp(options.mipLodBias, -deviceProperties.v10.limits.maxSamplerLodBias, deviceProperties.v10.limits.maxSamplerLodBias),
 			.anisotropyEnable = if (options.maxAnisotropy != null and enabledDeviceFeatures.v10.samplerAnisotropy == c.VK_TRUE) c.VK_TRUE else c.VK_FALSE,
-			.maxAnisotropy = if (enabledDeviceFeatures.v10.samplerAnisotropy == c.VK_TRUE) options.maxAnisotropy orelse 0 else 0,
+			.maxAnisotropy = std.math.clamp(options.maxAnisotropy orelse 1, 1, deviceProperties.v10.limits.maxSamplerAnisotropy),
 			.compareEnable = c.VK_FALSE, // TODO: This may be useful for shadow map sampling
 			.minLod = 0,
 			.maxLod = c.VK_LOD_CLAMP_NONE,
@@ -1337,6 +1538,7 @@ pub const Image = struct { // MARK: Image
 	}
 
 	const UploadDataConfig = struct {
+		preserveContents: bool = false,
 		imageOffset: c.struct_VkOffset3D = .{},
 		imageExtent: c.struct_VkExtent3D,
 		arrayLayer: u32 = 0,
@@ -1346,56 +1548,65 @@ pub const Image = struct { // MARK: Image
 
 	pub fn uploadData(self: Image, data: []const u8, config: UploadDataConfig) void {
 		if (data.len == 0) return;
-		const stagingBuffer: Buffer = .init(data.len, .{.usage = c.VK_BUFFER_USAGE_TRANSFER_SRC_BIT, .hostAccessible = true});
-		defer stagingBuffer.deferredDeinit();
-		var gpuMemory: ?*anyopaque = undefined;
-		checkResult(c.vmaMapMemory(gpu_allocator.handle, stagingBuffer.allocation, &gpuMemory));
-		@memcpy(@as([*]u8, @ptrCast(gpuMemory.?)), data);
-		c.vmaUnmapMemory(gpu_allocator.handle, stagingBuffer.allocation);
-		upload.commands.pipelineBarrier(.{.imageMemoryBarriers = &.{
+		const staging = Buffer.createStagingBuffer(data.len, .{});
+		@memcpy(staging.mapping, data);
+		var regions = [_]c.VkBufferImageCopy2{.{
+			.sType = c.VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
+			.imageSubresource = .{
+				.aspectMask = @backingInt(config.aspect),
+				.mipLevel = config.mipLevel,
+				.baseArrayLayer = config.arrayLayer,
+				.layerCount = 1,
+			},
+			.imageOffset = config.imageOffset,
+			.imageExtent = config.imageExtent,
+		}};
+		self.uploadStaged(staging, .{
+			.preserveContents = config.preserveContents,
+			.range = .{.aspectMask = @backingInt(config.aspect), .baseMipLevel = config.mipLevel, .levelCount = 1, .baseArrayLayer = config.arrayLayer, .layerCount = 1},
+			.regions = &regions,
+		});
+	}
+
+	/// Region offsets are relative to the staging slice and consumed by this call.
+	pub fn uploadStaged(self: Image, staging: Buffer.Staging, config: struct {
+		range: c.VkImageSubresourceRange,
+		regions: []c.VkBufferImageCopy2,
+		preserveContents: bool = false,
+	}) void {
+		staging.flush();
+		for (config.regions) |*region| region.bufferOffset += staging.offset;
+		upload.commandBuffer().pipelineBarrier(.{.imageMemoryBarriers = &.{
 			.{
 				.sType = c.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-				.srcStageMask = c.VK_PIPELINE_STAGE_2_NONE,
-				.srcAccessMask = c.VK_ACCESS_2_NONE,
+				.srcStageMask = if (config.preserveContents) c.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT else c.VK_PIPELINE_STAGE_2_NONE,
+				.srcAccessMask = if (config.preserveContents) c.VK_ACCESS_2_MEMORY_READ_BIT | c.VK_ACCESS_2_MEMORY_WRITE_BIT else c.VK_ACCESS_2_NONE,
 				.dstStageMask = c.VK_PIPELINE_STAGE_2_TRANSFER_BIT,
 				.dstAccessMask = c.VK_ACCESS_2_TRANSFER_WRITE_BIT,
-				.oldLayout = c.VK_IMAGE_LAYOUT_UNDEFINED,
+				.oldLayout = if (config.preserveContents) c.VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL else c.VK_IMAGE_LAYOUT_UNDEFINED,
 				.newLayout = c.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
 				.image = self.handle,
-				.subresourceRange = .{.aspectMask = @backingInt(config.aspect), .baseMipLevel = config.mipLevel, .levelCount = 1, .baseArrayLayer = config.arrayLayer, .layerCount = 1},
+				.subresourceRange = config.range,
 			},
 		}});
-		upload.commands.copyBufferToImage(self, c.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, stagingBuffer, &.{
-			.{
-				.sType = c.VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
-				.bufferOffset = 0,
-				.imageSubresource = .{
-					.aspectMask = @backingInt(config.aspect),
-					.mipLevel = config.mipLevel,
-					.baseArrayLayer = config.arrayLayer,
-					.layerCount = 1,
-				},
-				.imageOffset = config.imageOffset,
-				.imageExtent = config.imageExtent,
-			},
-		});
+		upload.commands.copyBufferToImage(self, c.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, staging.buffer, config.regions);
 		upload.commands.pipelineBarrier(.{.imageMemoryBarriers = &.{
 			.{
 				.sType = c.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
 				.srcStageMask = c.VK_PIPELINE_STAGE_2_TRANSFER_BIT,
 				.srcAccessMask = c.VK_ACCESS_2_TRANSFER_WRITE_BIT,
-				.dstStageMask = c.VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
-				.dstAccessMask = c.VK_ACCESS_SHADER_READ_BIT,
+				.dstStageMask = c.VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | c.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+				.dstAccessMask = c.VK_ACCESS_2_SHADER_READ_BIT,
 				.oldLayout = c.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
 				.newLayout = c.VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,
 				.image = self.handle,
-				.subresourceRange = .{.aspectMask = @backingInt(config.aspect), .baseMipLevel = config.mipLevel, .levelCount = 1, .baseArrayLayer = config.arrayLayer, .layerCount = 1},
+				.subresourceRange = config.range,
 			},
 		}});
 	}
 
 	pub fn uploadImage(dest: Image, source: Image) void {
-		upload.commands.pipelineBarrier(.{.imageMemoryBarriers = &.{
+		upload.commandBuffer().pipelineBarrier(.{.imageMemoryBarriers = &.{
 			.{
 				.sType = c.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
 				.srcStageMask = c.VK_PIPELINE_STAGE_2_NONE,
@@ -1409,8 +1620,8 @@ pub const Image = struct { // MARK: Image
 			},
 			.{
 				.sType = c.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-				.srcStageMask = c.VK_PIPELINE_STAGE_2_NONE,
-				.srcAccessMask = c.VK_ACCESS_2_NONE,
+				.srcStageMask = c.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+				.srcAccessMask = c.VK_ACCESS_2_MEMORY_READ_BIT | c.VK_ACCESS_2_MEMORY_WRITE_BIT,
 				.dstStageMask = c.VK_PIPELINE_STAGE_2_TRANSFER_BIT,
 				.dstAccessMask = c.VK_ACCESS_2_TRANSFER_READ_BIT,
 				.oldLayout = c.VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,
@@ -1444,8 +1655,8 @@ pub const Image = struct { // MARK: Image
 				.sType = c.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
 				.srcStageMask = c.VK_PIPELINE_STAGE_2_TRANSFER_BIT,
 				.srcAccessMask = c.VK_ACCESS_2_TRANSFER_WRITE_BIT,
-				.dstStageMask = c.VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
-				.dstAccessMask = c.VK_ACCESS_SHADER_READ_BIT,
+				.dstStageMask = c.VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | c.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+				.dstAccessMask = c.VK_ACCESS_2_SHADER_READ_BIT,
 				.oldLayout = c.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
 				.newLayout = c.VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,
 				.image = dest.handle,
@@ -1455,8 +1666,8 @@ pub const Image = struct { // MARK: Image
 				.sType = c.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
 				.srcStageMask = c.VK_PIPELINE_STAGE_2_TRANSFER_BIT,
 				.srcAccessMask = c.VK_ACCESS_2_TRANSFER_READ_BIT,
-				.dstStageMask = c.VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
-				.dstAccessMask = c.VK_ACCESS_SHADER_READ_BIT,
+				.dstStageMask = c.VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | c.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+				.dstAccessMask = c.VK_ACCESS_2_SHADER_READ_BIT,
 				.oldLayout = c.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
 				.newLayout = c.VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,
 				.image = source.handle,
@@ -1506,7 +1717,6 @@ pub const gpu_garbage_collection = struct { // MARK: gpu_garbage_collection
 		imageView: c.VkImageView,
 		semaphore: Semaphore,
 		fence: Fence,
-		swapChain: *SwapChain,
 
 		fn deinit(self: Entry) void {
 			switch (self) {
@@ -1546,7 +1756,7 @@ pub const gpu_garbage_collection = struct { // MARK: gpu_garbage_collection
 
 var frameIndex: usize = 0;
 
-pub fn beginRender() *Frame {
+pub fn beginRender() ?*Frame {
 	return SwapChain.beginRender();
 }
 

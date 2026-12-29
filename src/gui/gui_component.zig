@@ -1,5 +1,3 @@
-const std = @import("std");
-
 const main = @import("main");
 const vec = main.vec;
 const Vec2f = vec.Vec2f;
@@ -45,14 +43,6 @@ pub const GuiComponent = union(enum) { // MARK: GuiComponent
 		switch (self) {
 			inline else => |impl| {
 				return &impl.pos;
-			},
-		}
-	}
-
-	pub fn mutSize(self: GuiComponent) *Vec2f {
-		switch (self) {
-			inline else => |impl| {
-				return &impl.size;
 			},
 		}
 	}

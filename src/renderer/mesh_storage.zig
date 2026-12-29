@@ -25,7 +25,8 @@ const ChunkMeshNode = struct {
 	mesh: Atomic(?*chunk_meshing.ChunkMesh) = .init(null),
 	active: bool = false,
 	rendered: bool = false,
-	finishedMeshing: bool = false, // Must be synced with mesh.finishedMeshing
+	// Only the render thread publishes readiness after a successful upload.
+	finishedMeshing: bool = false,
 	finishedMeshingHigherResolution: u8 = 0, // Must be synced with finishedMeshing of the 8 higher resolution chunks.
 	pos: chunk.ChunkPosition = undefined,
 	isNeighborLod: [6]bool = @splat(false), // Must be synced with mesh.isNeighborLod
@@ -35,9 +36,11 @@ const storageMask = storageSize - 1;
 var storageLists: [settings.highestSupportedLod + 1]*[storageSize*storageSize*storageSize]ChunkMeshNode = undefined;
 var mapStorageLists: [settings.highestSupportedLod + 1]*[storageSize*storageSize]Atomic(?*light_map.LightMapFragment) = undefined;
 var meshList: main.List(*chunk_meshing.ChunkMesh) = .empty;
-var priorityMeshUpdateList: main.utils.ConcurrentQueue(chunk.ChunkPosition) = undefined;
+var priorityMeshUpdateList: main.utils.CircularBufferQueue(chunk.ChunkPosition) = undefined;
 pub var updatableList: main.List(chunk.ChunkPosition) = .empty;
 var mapUpdatableList: main.utils.ConcurrentQueue(*light_map.LightMapFragment) = undefined;
+// Keep positions, never pointers to meshes that can be evicted while waiting.
+var waitingForLightMap: main.List(chunk.ChunkPosition) = .empty;
 var lastPx: i32 = 0;
 var lastPy: i32 = 0;
 var lastPz: i32 = 0;
@@ -51,18 +54,6 @@ pub const BlockUpdate = struct {
 
 	pub fn init(pos: Vec3i, block: blocks.Block, blockEntityData: []const u8) BlockUpdate {
 		return .{.pos = pos, .newBlock = block, .blockEntityData = blockEntityData};
-	}
-
-	pub fn initManaged(allocator: main.heap.NeverFailingAllocator, template: BlockUpdate) BlockUpdate {
-		return .{
-			.pos = template.pos,
-			.newBlock = template.newBlock,
-			.blockEntityData = allocator.dupe(u8, template.blockEntityData),
-		};
-	}
-
-	pub fn deinitManaged(self: BlockUpdate, allocator: main.heap.NeverFailingAllocator) void {
-		allocator.free(self.blockEntityData);
 	}
 };
 
@@ -102,6 +93,7 @@ pub fn deinit() void {
 	}
 
 	updatableList.clearAndFree(main.globalAllocator);
+	waitingForLightMap.clearAndFree(main.globalAllocator);
 	while (mapUpdatableList.popFront()) |map| {
 		map.deferredDeinit();
 	}
@@ -156,20 +148,36 @@ fn getMapPiecePointer(x: i32, y: i32, voxelSize: u31) *Atomic(?*light_map.LightM
 	return &mapStorageLists[lod][@intCast(index)];
 }
 
-pub fn getLightMapPiece(x: i32, y: i32, voxelSize: u31) ?*light_map.LightMapFragment {
-	return getMapPiecePointer(x, y, voxelSize).load(.acquire);
+fn lightMapFor(pos: chunk.ChunkPosition) ?*light_map.LightMapFragment {
+	return matchingLightMap(pos, getMapPiecePointer(pos.wx, pos.wy, pos.voxelSize).load(.acquire));
+}
+
+fn matchingLightMap(pos: chunk.ChunkPosition, candidate: ?*light_map.LightMapFragment) ?*light_map.LightMapFragment {
+	const map = candidate orelse return null;
+	const mask = ~@as(i32, light_map.LightMapFragment.mapSize*pos.voxelSize - 1);
+	if (map.pos.voxelSize != pos.voxelSize or map.pos.wx != (pos.wx & mask) or map.pos.wy != (pos.wy & mask)) return null;
+	return map;
+}
+
+test "lighting waits for the correct map when a storage slot is reused" {
+	const pos = chunk.ChunkPosition.initFromWorldPos(.{-1, 3, 0}, 2);
+	try std.testing.expect(matchingLightMap(pos, null) == null);
+	var map: light_map.LightMapFragment = undefined;
+	const width = light_map.LightMapFragment.mapSize*2;
+	map.init((storageSize - 1)*width, 0, 2);
+	try std.testing.expect(matchingLightMap(pos, &map) == null);
+	map.init(-width, 0, 2);
+	try std.testing.expect(matchingLightMap(pos, &map) == &map);
 }
 
 pub fn getBlockFromRenderThread(x: i32, y: i32, z: i32) ?blocks.Block {
-	const node = getNodePointer(.{.wx = x, .wy = y, .wz = z, .voxelSize = 1});
-	const mesh = node.mesh.load(.acquire) orelse return null;
+	const mesh = getMesh(.{.wx = x, .wy = y, .wz = z, .voxelSize = 1}) orelse return null;
 	const block = mesh.chunk.getBlock(x & chunk.chunkMask, y & chunk.chunkMask, z & chunk.chunkMask);
 	return block;
 }
 
 pub fn getLight(wx: i32, wy: i32, wz: i32) ?[6]u8 {
-	const node = getNodePointer(.{.wx = wx, .wy = wy, .wz = wz, .voxelSize = 1});
-	const mesh = node.mesh.load(.acquire) orelse return null;
+	const mesh = getMesh(.{.wx = wx, .wy = wy, .wz = wz, .voxelSize = 1}) orelse return null;
 	const pos: chunk.BlockPos = .fromWorldCoords(wx, wy, wz);
 	return mesh.lightingData[1].getValue(pos).toArray() ++ mesh.lightingData[0].getValue(pos).toArray();
 }
@@ -177,8 +185,7 @@ pub fn getLight(wx: i32, wy: i32, wz: i32) ?[6]u8 {
 pub fn getBlockFromAnyLodFromRenderThread(x: i32, y: i32, z: i32) blocks.Block {
 	var lod: u5 = 0;
 	while (lod <= settings.highestLod) : (lod += 1) {
-		const node = getNodePointer(.{.wx = x, .wy = y, .wz = z, .voxelSize = @as(u31, 1) << lod});
-		const mesh = node.mesh.load(.acquire) orelse continue;
+		const mesh = getMesh(.{.wx = x, .wy = y, .wz = z, .voxelSize = @as(u31, 1) << lod}) orelse continue;
 		const block = mesh.chunk.getBlock(x & chunk.chunkMask << lod, y & chunk.chunkMask << lod, z & chunk.chunkMask << lod);
 		return block;
 	}
@@ -194,15 +201,6 @@ pub fn getMesh(pos: chunk.ChunkPosition) ?*chunk_meshing.ChunkMesh {
 		return null;
 	}
 	return mesh;
-}
-
-pub fn getMeshFromAnyLod(wx: i32, wy: i32, wz: i32, voxelSize: u31) ?*chunk_meshing.ChunkMesh {
-	var lod: u5 = @ctz(voxelSize);
-	while (lod < settings.highestLod) : (lod += 1) {
-		const mesh = getMesh(.{.wx = wx & ~chunk.chunkMask << lod, .wy = wy & ~chunk.chunkMask << lod, .wz = wz & ~chunk.chunkMask << lod, .voxelSize = @as(u31, 1) << lod});
-		return mesh orelse continue;
-	}
-	return null;
 }
 
 pub fn getNeighbor(_pos: chunk.ChunkPosition, resolution: u31, neighbor: chunk.Neighbor) ?*chunk_meshing.ChunkMesh {
@@ -544,11 +542,7 @@ fn createNewMeshes(olderPx: i32, olderPy: i32, olderPz: i32, olderRD: u16, meshR
 	}
 }
 
-pub noinline fn updateAndGetRenderChunks(conn: *network.Connection, frustum: *const main.renderer.Frustum, playerPos: Vec3d, renderDistance: u16) []*chunk_meshing.ChunkMesh { // MARK: updateAndGetRenderChunks()
-	meshList.clearRetainingCapacity();
-
-	const playerPosInt: Vec3i = @floor(playerPos);
-
+pub fn requestChunks(conn: *network.Connection, playerPos: Vec3d, renderDistance: u16) void {
 	var meshRequests: main.ListManaged(chunk.ChunkPosition) = .init(main.stackAllocator);
 	defer meshRequests.deinit();
 	var mapRequests: main.ListManaged(light_map.MapFragmentPosition) = .init(main.stackAllocator);
@@ -571,6 +565,82 @@ pub noinline fn updateAndGetRenderChunks(conn: *network.Connection, frustum: *co
 	// Make requests as soon as possible to reduce latency:
 	network.protocols.light_map_request.sendRequest(conn, mapRequests.items);
 	network.protocols.chunk_request.sendRequest(conn, meshRequests.items, .{lastPx, lastPy, lastPz}, lastRD);
+}
+
+fn readyUploads(node: *const ChunkMeshNode, lod: u3, pos: chunk.ChunkPosition) usize {
+	// The traversal keeps the parent until all eight children are uploaded.
+	const children: usize = if (lod == 0) 0 else @popCount(node.finishedMeshingHigherResolution);
+	if (!node.finishedMeshing and children == 0) return 0;
+	if (!node.pos.equals(pos)) return 0;
+	return children + @intFromBool(node.finishedMeshing);
+}
+
+test "spawn waits for uploaded chunks and complete sets of children" {
+	var node: ChunkMeshNode = .{};
+	const pos = chunk.ChunkPosition.initFromWorldPos(@splat(0), 2);
+	try std.testing.expectEqual(0, readyUploads(&node, 0, pos));
+	node.pos = pos;
+	node.finishedMeshing = true;
+	try std.testing.expectEqual(1, readyUploads(&node, 0, pos));
+	node.finishedMeshingHigherResolution = 0x7f;
+	try std.testing.expectEqual(8, readyUploads(&node, 1, pos));
+	node.finishedMeshingHigherResolution = 0xff;
+	try std.testing.expectEqual(9, readyUploads(&node, 1, pos));
+	node.finishedMeshing = false;
+	try std.testing.expectEqual(8, readyUploads(&node, 1, pos));
+	node.pos.wx += storageSize*chunk.chunkSize*2;
+	try std.testing.expectEqual(0, readyUploads(&node, 1, pos));
+}
+
+// A parent is only replaced when its children and their lighting neighbors
+// fit in the request sphere. Keep the horizontal area wide enough for trees.
+fn spawnRadius(voxelSize: u31, renderDistance: u16) Vec3i {
+	const size = chunk.chunkSize*voxelSize;
+	if (renderDistance < 5) return @splat(size/8);
+	const horizontal = @min(size/2, 4*chunk.chunkSize);
+	return .{horizontal, horizontal, if (voxelSize == 1) horizontal else horizontal/2};
+}
+
+test "spawn coverage stays inside the requested lighting neighborhood" {
+	for (4..6) |rd| {
+		for (0..settings.highestSupportedLod + 1) |lod| {
+			const voxelSize: u31 = @as(u31, 1) << @intCast(lod);
+			const size: i32 = voxelSize*chunk.chunkSize;
+			const radius = spawnRadius(voxelSize, @intCast(rd));
+			// Eight corners only cover the interior if no axis skips a chunk.
+			try std.testing.expect(@reduce(.Max, radius)*2 <= size);
+			const reach = radius + @as(Vec3i, @splat(size));
+			const requested = @as(i32, @intCast(rd))*(if (lod == 0) size else @divExact(size, 2));
+			try std.testing.expect(@reduce(.Add, reach*reach) < requested*requested);
+		}
+	}
+}
+
+/// Check the chunks surrounding the camera, including the ground and the
+/// held item's light samples. A fully lit air chunk can have no faces.
+pub fn loadingProgress(playerPos: Vec3d) f32 {
+	const center: Vec3i = @floor(playerPos);
+	var ready: usize = 0;
+	for (0..settings.highestLod + 1) |lod| {
+		const voxelSize = @as(u31, 1) << @intCast(lod);
+		const radius = spawnRadius(voxelSize, lastRD);
+		for (0..8) |corner| {
+			const offset: Vec3i = .{
+				if (corner & 1 == 0) -radius[0] else radius[0],
+				if (corner & 2 == 0) -radius[1] else radius[1],
+				if (corner & 4 == 0) -radius[2] else radius[2],
+			};
+			const pos = chunk.ChunkPosition.initFromWorldPos(center +% offset, voxelSize);
+			const node = getNodePointer(pos);
+			ready += readyUploads(node, @intCast(lod), pos);
+		}
+	}
+	return @as(f32, @floatFromInt(ready))/@as(f32, @floatFromInt(8*(9*@as(usize, settings.highestLod) + 1)));
+}
+
+pub noinline fn getRenderChunks(frustum: *const main.renderer.Frustum, playerPos: Vec3d) []*chunk_meshing.ChunkMesh {
+	meshList.clearRetainingCapacity();
+	const playerPosInt: Vec3i = @floor(playerPos);
 
 	// Finds all visible chunks and lod chunks using a breadth-first hierarchical search.
 
@@ -685,7 +755,7 @@ pub noinline fn updateAndGetRenderChunks(conn: *network.Connection, frustum: *co
 			const mesh = node.mesh.load(.acquire).?; // no other thread is allowed to overwrite the mesh (unless it's null).
 			mesh.isNeighborLod = isNeighborLod;
 			node.isNeighborLod = isNeighborLod;
-			mesh.uploadData();
+			addToUpdateList(mesh);
 		}
 	}
 	for (nodeList.items) |node| {
@@ -694,10 +764,8 @@ pub noinline fn updateAndGetRenderChunks(conn: *network.Connection, frustum: *co
 
 		const mesh = node.mesh.load(.acquire).?; // no other thread is allowed to overwrite the mesh (unless it's null).
 
-		if (mesh.needsMeshUpdate) {
-			mesh.needsMeshUpdate = false;
-			mesh.uploadData();
-		}
+		// The queue still holds the retry if this visible mesh is busy.
+		if (mesh.needsMeshUpdate.swap(false, .acq_rel) and !mesh.tryUploadData()) mesh.needsMeshUpdate.store(true, .release);
 		// Remove empty meshes.
 		if (!mesh.isEmpty()) {
 			meshList.append(main.globalAllocator, mesh);
@@ -710,15 +778,15 @@ pub noinline fn updateAndGetRenderChunks(conn: *network.Connection, frustum: *co
 pub fn updateMeshes(targetTime: std.Io.Timestamp) void { // MARK: updateMeshes()
 	mutex.lock();
 	defer mutex.unlock();
-	while (priorityMeshUpdateList.popFront()) |pos| {
+	// Process a snapshot so uploads that are busy cannot consume the whole frame.
+	for (0..priorityMeshUpdateList.len) |_| {
+		const pos = priorityMeshUpdateList.popFront().?;
 		const mesh = getMesh(pos) orelse continue;
-		if (!mesh.needsMeshUpdate) {
-			continue;
-		}
-		mesh.needsMeshUpdate = false;
+		if (!getNodePointer(pos).finishedMeshing) continue;
+		if (!mesh.needsMeshUpdate.swap(false, .acq_rel)) continue;
 		mutex.unlock();
 		defer mutex.lock();
-		mesh.uploadData();
+		if (!mesh.tryUploadData()) addToUpdateList(mesh);
 		if (targetTime.durationTo(main.timestamp()).nanoseconds >= 0) break; // Update at least one mesh.
 	}
 	while (mapUpdatableList.popFront()) |map| {
@@ -731,6 +799,24 @@ pub fn updateMeshes(targetTime: std.Io.Timestamp) void { // MARK: updateMeshes()
 			}
 		}
 	}
+	// Map decoding and chunk decoding run independently. Resume on a worker
+	// only after publication, without occupying workers while the map is in flight.
+	var pending: usize = 0;
+	while (pending < waitingForLightMap.items.len) {
+		const pos = waitingForLightMap.items[pending];
+		if (getMesh(pos) != null) {
+			if (lightMapFor(pos) == null) {
+				pending += 1;
+				continue;
+			}
+			ChunkMesh.scheduleInitialLighting(pos);
+		}
+		_ = waitingForLightMap.swapRemove(pending);
+	}
+	// Keep busy initial uploads out of the priority search until the next frame.
+	var retry: main.ListManaged(chunk.ChunkPosition) = .init(main.stackAllocator);
+	defer retry.deinit();
+	defer updatableList.appendSlice(main.globalAllocator, retry.items);
 	while (updatableList.items.len != 0) {
 		// TODO: Find a faster solution than going through the entire list every frame.
 		var closestPriority: f32 = -std.math.floatMax(f32);
@@ -762,10 +848,14 @@ pub fn updateMeshes(targetTime: std.Io.Timestamp) void { // MARK: updateMeshes()
 			const node = getNodePointer(pos);
 			if (node.finishedMeshing) continue;
 			const mesh = getMesh(pos) orelse continue;
-			node.finishedMeshing = true;
-			mesh.finishedMeshing = true;
-			updateHigherLodNodeFinishedMeshing(pos, true);
-			mesh.uploadData();
+			// The initial upload includes any changes already queued by a worker.
+			_ = mesh.needsMeshUpdate.swap(false, .acq_rel);
+			if (mesh.tryUploadData()) {
+				node.finishedMeshing = true;
+				updateHigherLodNodeFinishedMeshing(pos, true);
+			} else {
+				retry.append(pos);
+			}
 		}
 		if (targetTime.durationTo(main.timestamp()).nanoseconds >= 0) break; // Update at least one mesh.
 	}
@@ -776,13 +866,10 @@ pub fn updateMeshes(targetTime: std.Io.Timestamp) void { // MARK: updateMeshes()
 pub fn addToUpdateList(mesh: *chunk_meshing.ChunkMesh) void {
 	mutex.lock();
 	defer mutex.unlock();
-	if (mesh.finishedMeshing) {
-		priorityMeshUpdateList.pushBack(mesh.pos);
-		mesh.needsMeshUpdate = true;
-	}
+	if (!mesh.needsMeshUpdate.swap(true, .acq_rel)) priorityMeshUpdateList.pushBack(mesh.pos);
 }
 
-pub fn addMeshToStorage(mesh: *chunk_meshing.ChunkMesh) error{ AlreadyStored, NoLongerNeeded }!void {
+pub fn addMeshToStorage(mesh: *chunk_meshing.ChunkMesh) error{ AlreadyStored, NoLongerNeeded }!?*light_map.LightMapFragment {
 	mutex.lock();
 	defer mutex.unlock();
 	if (!isInRenderDistance(mesh.pos)) {
@@ -792,8 +879,16 @@ pub fn addMeshToStorage(mesh: *chunk_meshing.ChunkMesh) error{ AlreadyStored, No
 	if (node.mesh.cmpxchgStrong(null, mesh, .release, .monotonic) != null) {
 		return error.AlreadyStored;
 	}
-	node.finishedMeshing = mesh.finishedMeshing;
-	updateHigherLodNodeFinishedMeshing(mesh.pos, mesh.finishedMeshing);
+	if (lightMapFor(mesh.pos)) |map| return map;
+	waitingForLightMap.append(main.globalAllocator, mesh.pos);
+	return null;
+}
+
+pub fn pendingLightMap(mesh: *ChunkMesh) ?*light_map.LightMapFragment {
+	mutex.lock();
+	defer mutex.unlock();
+	if (getMesh(mesh.pos) != mesh) return null;
+	return lightMapFor(mesh.pos);
 }
 
 pub fn finishMesh(pos: chunk.ChunkPosition) void {

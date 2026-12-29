@@ -382,12 +382,6 @@ pub fn FixedSizeCircularBuffer(T: type, capacity: comptime_int) type { // MARK: 
 			self.len += 1;
 		}
 
-		pub fn forcePushFront(self: *Self, elem: T) ?T {
-			const result = if (self.len >= capacity) self.popBack() else null;
-			self.pushFrontAssumeCapacity(elem);
-			return result;
-		}
-
 		pub fn pushBackSlice(self: *Self, elems: []const T) !void {
 			if (elems.len + self.len > capacity) {
 				return error.OutOfMemory;
@@ -675,15 +669,6 @@ pub fn ConcurrentMaxHeap(comptime T: type) type { // MARK: ConcurrentMaxHeap
 				self.array[parentIndex] = self.array[i];
 				self.array[i] = local;
 				i = parentIndex;
-			}
-		}
-
-		/// Needs to be called after updating the priority of all elements.
-		pub fn updatePriority(self: *@This()) void {
-			self.mutex.lock();
-			defer self.mutex.unlock();
-			for (0..self.size) |i| {
-				self.siftUp(i);
 			}
 		}
 
@@ -1143,23 +1128,6 @@ pub fn PaletteCompressedRegion(T: type, size: comptime_int) type { // MARK: Pale
 			impl.paletteOccupancy[0] = size;
 		}
 
-		pub fn initCopy(self: *Self, template: *const Self) void {
-			const impl = main.globalAllocator.create(Impl);
-			const templateImpl = template.impl.load(.acquire);
-			const dataDupe = DynamicPackedIntArray(size).initCapacity(templateImpl.data.bitSize);
-			@memcpy(dataDupe.data, templateImpl.data.data);
-			self.* = .{
-				.impl = .init(impl),
-			};
-			impl.* = .{
-				.data = dataDupe,
-				.palette = main.globalAllocator.dupe(Atomic(T), templateImpl.palette),
-				.paletteOccupancy = main.globalAllocator.dupe(u32, templateImpl.paletteOccupancy),
-				.paletteLength = templateImpl.paletteLength,
-				.activePaletteEntries = templateImpl.activePaletteEntries,
-			};
-		}
-
 		pub fn initCapacity(self: *Self, paletteLength: u32) void {
 			std.debug.assert(paletteLength < 0x80000000 and paletteLength > 0);
 			const bitSize: u5 = getTargetBitSize(paletteLength);
@@ -1466,9 +1434,9 @@ pub fn GenericInterpolation(comptime elements: comptime_int) type { // MARK: Gen
 	return struct {
 		lastPos: [frames][elements]f64,
 		lastVel: [frames][elements]f64,
-		lastTimes: [frames]i16,
+		lastTimes: [frames]?i16,
 		frontIndex: u32,
-		currentPoint: ?u31,
+		currentPoint: ?u32,
 		outPos: *[elements]f64,
 		outVel: *[elements]f64,
 
@@ -1477,12 +1445,14 @@ pub fn GenericInterpolation(comptime elements: comptime_int) type { // MARK: Gen
 			self.outVel = initialVelocity;
 			@memset(&self.lastPos, self.outPos.*);
 			@memset(&self.lastVel, self.outVel.*);
+			@memset(&self.lastTimes, null);
 			self.frontIndex = 0;
 			self.currentPoint = null;
 		}
 
 		pub fn updatePosition(self: *@This(), pos: *const [elements]f64, vel: *const [elements]f64, time: i16) void {
 			self.frontIndex = (self.frontIndex + 1)%frames;
+			if (self.currentPoint == self.frontIndex) self.currentPoint = null;
 			@memcpy(&self.lastPos[self.frontIndex], pos);
 			@memcpy(&self.lastVel[self.frontIndex], vel);
 			self.lastTimes[self.frontIndex] = time;
@@ -1513,87 +1483,59 @@ pub fn GenericInterpolation(comptime elements: comptime_int) type { // MARK: Gen
 			}
 		}
 
-		fn determineNextDataPoint(self: *@This(), time: i16, lastTime: *i16) void {
-			if (self.currentPoint != null and self.lastTimes[self.currentPoint.?] -% time <= 0) {
-				// Jump to the last used value and adjust the time to start at that point.
-				lastTime.* = self.lastTimes[self.currentPoint.?];
-				@memcpy(self.outPos, &self.lastPos[self.currentPoint.?]);
-				@memcpy(self.outVel, &self.lastVel[self.currentPoint.?]);
-				self.currentPoint = null;
-			}
-
-			if (self.currentPoint == null) {
-				// Need a new point:
-				var smallestTime: i16 = std.math.maxInt(i16);
-				var smallestIndex: ?u31 = null;
-				for (self.lastTimes, 0..) |lastTimeI, i| {
-					//                   ↓ Only using a future time value that is far enough away to prevent jumping.
-					if (lastTimeI -% time >= 50 and lastTimeI -% time < smallestTime) {
-						smallestTime = lastTimeI -% time;
-						smallestIndex = @intCast(i);
+		fn determineNextDataPoint(self: *@This(), time: i16, elapsed: *i16) ?u32 {
+			var reached: ?u32 = null;
+			var next: ?u32 = null;
+			var nearest: i16 = std.math.maxInt(i16);
+			for (&self.lastTimes, 0..) |*slot, i| {
+				const remaining = (slot.* orelse continue) -% time;
+				if (remaining <= 0) {
+					// Retire old samples so they cannot reappear after the clock wraps.
+					const index: u32 = @intCast(i);
+					if (self.currentPoint == index) {
+						elapsed.* = @min(elapsed.*, 0 -| remaining);
+						reached = index;
+						self.currentPoint = null;
 					}
+					slot.* = null;
+				} else if (remaining >= 50 and remaining <= nearest) {
+					// Leave enough time to smoothly approach a new target.
+					nearest = remaining;
+					next = @intCast(i);
 				}
-				self.currentPoint = smallestIndex;
 			}
+			if (self.currentPoint == null) self.currentPoint = next;
+			return reached;
 		}
 
-		pub fn update(self: *@This(), time: i16, _lastTime: i16) void {
-			var lastTime = _lastTime;
-			self.determineNextDataPoint(time, &lastTime);
-
-			var deltaTime = @as(f64, @floatFromInt(time -% lastTime))/1000;
-			if (deltaTime < 0) {
-				std.log.warn("Experienced time travel. Current time: {} Last time: {}", .{time, lastTime});
-				lastTime = time;
-				deltaTime = 0;
-			}
-
-			if (self.currentPoint == null) {
-				const drag = std.math.pow(f64, 0.5, deltaTime);
-				for (self.outPos, self.outVel) |*pos, *vel| {
-					// Just move on with the current velocity.
-					pos.* += (vel.*)*deltaTime;
-					// Add some drag to prevent moving far away on short connection loss.
-					vel.* *= drag;
-				}
-			} else {
-				const tScale = @as(f64, @floatFromInt(self.lastTimes[self.currentPoint.?] -% lastTime))/1000;
-				const t = deltaTime;
-				for (self.outPos, 0..) |_, i| {
-					self.interpolateCoordinate(i, t, tScale);
-				}
-			}
+		pub fn update(self: *@This(), time: i16, lastTime: i16) void {
+			self.updateIndexed(time, lastTime, &.{0}, elements, elements);
 		}
 
-		pub fn updateIndexed(self: *@This(), time: i16, _lastTime: i16, indices: []u16, comptime coordinatesPerIndex: comptime_int) void {
-			var lastTime = _lastTime;
-			self.determineNextDataPoint(time, &lastTime);
-
-			var deltaTime = @as(f64, @floatFromInt(time -% lastTime))/1000;
-			if (deltaTime < 0) {
-				std.log.warn("Experienced time travel. Current time: {} Last time: {}", .{time, lastTime});
-				lastTime = time;
-				deltaTime = 0;
-			}
-
-			if (self.currentPoint == null) {
-				const drag = std.math.pow(f64, 0.5, deltaTime);
-				for (indices) |i| {
-					const index = @as(usize, i)*coordinatesPerIndex;
-					for (0..coordinatesPerIndex) |j| {
-						// Just move on with the current velocity.
-						self.outPos[index + j] += self.outVel[index + j]*deltaTime;
-						// Add some drag to prevent moving far away on short connection loss.
-						self.outVel[index + j] *= drag;
+		pub fn updateIndexed(self: *@This(), time: i16, lastTime: i16, indices: []const u16, comptime stride: usize, comptime coordinatesPerIndex: usize) void {
+			comptime std.debug.assert(coordinatesPerIndex <= stride);
+			// A clock adjustment can move the presentation time backwards.
+			var elapsed = time -% lastTime;
+			if (elapsed < 0) return;
+			const reached = self.determineNextDataPoint(time, &elapsed);
+			const deltaTime = @as(f64, @floatFromInt(elapsed))/1000;
+			// Add intervals after widening. Their sum can exceed the signed 16-bit clock range.
+			const tScale = if (self.currentPoint) |target| deltaTime + @as(f64, @floatFromInt(self.lastTimes[target].? -% time))/1000 else 0;
+			const drag = if (self.currentPoint == null) std.math.pow(f64, 0.5, deltaTime) else 1;
+			for (indices) |index| {
+				const base = @as(usize, index)*stride;
+				for (base..base + coordinatesPerIndex) |i| {
+					if (reached) |point| {
+						self.outPos[i] = self.lastPos[point][i];
+						self.outVel[i] = self.lastVel[point][i];
 					}
-				}
-			} else {
-				const tScale = @as(f64, @floatFromInt(self.lastTimes[self.currentPoint.?] -% lastTime))/1000;
-				const t = deltaTime;
-				for (indices) |i| {
-					const index = @as(usize, i)*coordinatesPerIndex;
-					for (0..coordinatesPerIndex) |j| {
-						self.interpolateCoordinate(index + j, t, tScale);
+					if (deltaTime == 0) continue;
+					if (self.currentPoint != null) {
+						self.interpolateCoordinate(i, deltaTime, tScale);
+					} else {
+						// Extrapolate with drag during short connection losses.
+						self.outPos[i] += self.outVel[i]*deltaTime;
+						self.outVel[i] *= drag;
 					}
 				}
 			}
@@ -1601,17 +1543,64 @@ pub fn GenericInterpolation(comptime elements: comptime_int) type { // MARK: Gen
 	};
 }
 
+test "interpolation starts with no target and handles a zero timestamp" {
+	var pos = [_]f64{0};
+	var vel = [_]f64{0};
+	var interpolation: GenericInterpolation(1) = undefined;
+	interpolation.init(&pos, &vel);
+	interpolation.update(-100, -110);
+	try std.testing.expect(interpolation.currentPoint == null);
+	interpolation.updatePosition(&.{10}, &.{0}, 0);
+	interpolation.update(-50, -100);
+	try std.testing.expectEqual(@as(f64, 5), pos[0]);
+	interpolation.update(-235, -50);
+	try std.testing.expectEqual(@as(f64, 5), pos[0]);
+	interpolation.update(0, -50);
+	try std.testing.expectEqual(@as(f64, 10), pos[0]);
+	try std.testing.expect(interpolation.currentPoint == null);
+	interpolation.update(-100, -100);
+	try std.testing.expect(interpolation.currentPoint == null);
+}
+
+test "indexed interpolation crosses clock wrap without touching inactive slots or padding" {
+	var pos = [_]f64{1, 2, 0, 4};
+	var vel = [_]f64{0, 0, 1, 0};
+	var interpolation: GenericInterpolation(4) = undefined;
+	interpolation.init(&pos, &vel);
+	interpolation.updatePosition(&.{9, 9, 10, 9}, &.{2, 2, 1, 2}, -32718);
+	interpolation.updateIndexed(-32768, 32718, &.{1}, 2, 1);
+	try std.testing.expectApproxEqAbs(@as(f64, 5), pos[2], 1e-10);
+	interpolation.updateIndexed(-32718, -32768, &.{1}, 2, 1);
+	try std.testing.expectEqualSlices(f64, &.{1, 2, 10, 4}, &pos);
+	try std.testing.expectEqualSlices(f64, &.{0, 0, 1, 0}, &vel);
+}
+
+test "clock offset acquisition and resync invalidate the previous frame time" {
+	var clock: TimeDifference = .{};
+	try std.testing.expect(clock.observeOffset(185));
+	try std.testing.expectEqual(@as(i16, 185), clock.difference.load(.monotonic));
+	try std.testing.expect(!clock.observeOffset(187));
+	try std.testing.expectEqual(@as(i16, 186), clock.difference.load(.monotonic));
+	clock.biasCounter.store(-std.math.maxInt(i16), .monotonic);
+	try std.testing.expect(clock.observeOffset(-90));
+	try std.testing.expectEqual(@as(i16, -90), clock.difference.load(.monotonic));
+}
+
 pub const TimeDifference = struct { // MARK: TimeDifference
 	difference: Atomic(i16) = .init(0),
 	// Checks how many times in a row we are off in the same direction
 	biasCounter: Atomic(i16) = .init(std.math.maxInt(i16)),
 
-	pub fn addDataPoint(self: *TimeDifference, time: i16) void {
-		const currentTime: i16 = @truncate(main.timestamp().toMilliseconds());
-		const timeDifference = currentTime -% time;
+	/// A new clock offset invalidates the caller's previous presentation time.
+	pub fn addDataPoint(self: *TimeDifference, time: i16) bool {
+		return self.observeOffset(@as(i16, @truncate(main.timestamp().toMilliseconds())) -% time);
+	}
+
+	fn observeOffset(self: *TimeDifference, timeDifference: i16) bool {
 		if (@abs(self.biasCounter.load(.monotonic)) > main.server.updatesPerSec*5) {
 			self.difference.store(timeDifference, .monotonic);
 			self.biasCounter.store(0, .monotonic);
+			return true;
 		}
 		if (timeDifference -% self.difference.load(.monotonic) > 0) {
 			_ = @atomicRmw(i16, &self.difference.raw, .Add, 1, .monotonic);
@@ -1624,6 +1613,7 @@ pub const TimeDifference = struct { // MARK: TimeDifference
 				self.biasCounter.store(0, .monotonic);
 			}
 		}
+		return false;
 	}
 };
 
@@ -1723,12 +1713,6 @@ pub const BinaryReader = struct { // MARK: BinaryReader
 		return int != 0;
 	}
 
-	pub fn readUntilDelimiter(self: *BinaryReader, comptime delimiter: u8) ![:delimiter]const u8 {
-		const len = std.mem.indexOfScalar(u8, self.remaining, delimiter) orelse return error.OutOfBounds;
-		defer self.remaining = self.remaining[len + 1 ..];
-		return self.remaining[0..len :delimiter];
-	}
-
 	pub fn readSlice(self: *BinaryReader, length: usize) error{ OutOfBounds, IntOutOfBounds }![]const u8 {
 		if (self.remaining.len < length) return error.OutOfBounds;
 		defer self.remaining = self.remaining[length..];
@@ -1752,10 +1736,6 @@ pub const BinaryWriter = struct { // MARK: BinaryWriter
 
 	pub fn deinit(self: *BinaryWriter) void {
 		self.data.deinit();
-	}
-
-	pub fn clearRetainingCapcity(self: *BinaryWriter) void {
-		self.data.clearRetainingCapacity();
 	}
 
 	pub fn writeVec(self: *BinaryWriter, T: type, value: T) void {
@@ -1815,12 +1795,6 @@ pub const BinaryWriter = struct { // MARK: BinaryWriter
 	pub fn writeSliceWithSize(self: *BinaryWriter, slice: []const u8) void {
 		self.writeVarInt(usize, slice.len);
 		self.writeSlice(slice);
-	}
-
-	pub fn writeWithDelimiter(self: *BinaryWriter, slice: []const u8, delimiter: u8) void {
-		std.debug.assert(!std.mem.containsAtLeast(u8, slice, 1, &.{delimiter}));
-		self.writeSlice(slice);
-		self.data.append(delimiter);
 	}
 };
 
@@ -2221,11 +2195,6 @@ test "SparseSet/reusing" {
 
 	try std.testing.expectEqual(set.get(secondId).?.*, expectSecond);
 	try std.testing.expectEqual(set.get(firstId).?.*, expectNew);
-}
-
-pub fn panicWithMessage(comptime fmt: []const u8, args: anytype) noreturn {
-	const message = main.stackAllocator.print(fmt, args);
-	@panic(message);
 }
 
 pub const obfuscationChar = "∗".*;

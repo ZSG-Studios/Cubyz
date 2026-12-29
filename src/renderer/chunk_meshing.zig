@@ -27,19 +27,6 @@ const mesh_storage = @import("mesh_storage.zig");
 
 var pipeline: graphics.Pipeline = undefined;
 var transparentPipeline: graphics.Pipeline = undefined;
-const UniformStruct = struct {
-	screenSize: c_int,
-	ambientLight: c_int,
-	contrast: c_int,
-	@"fog.color": c_int,
-	@"fog.density": c_int,
-	@"fog.fogLower": c_int,
-	@"fog.fogHigher": c_int,
-	reflectionMapSize: c_int,
-	lodDistance: c_int,
-	zNear: c_int,
-	zFar: c_int,
-};
 pub const Uniforms = extern struct {
 	ambientLight: [3]f32 align(16),
 	contrast: f32,
@@ -50,17 +37,7 @@ pub const Uniforms = extern struct {
 	zFar: f32,
 };
 
-var uniforms: UniformStruct = undefined;
-var transparentUniforms: UniformStruct = undefined;
 pub var commandPipeline: graphics.ComputePipeline = undefined;
-pub var commandUniforms: struct {
-	chunkIDIndex: c_int,
-	commandIndexStart: c_int,
-	size: c_int,
-	isTransparent: c_int,
-	onlyDrawPreviouslyInvisible: c_int,
-	lodDistance: c_int,
-} = undefined;
 pub const CommandUniforms = extern struct {
 	chunkIDIndex: c_uint,
 	commandIndexStart: c_uint,
@@ -70,7 +47,7 @@ pub const CommandUniforms = extern struct {
 	lodDistance: f32,
 };
 pub var occlusionTestPipeline: graphics.Pipeline = undefined;
-pub var vao: graphics.VertexArray = undefined;
+pub var vertexArray: graphics.VertexArray = undefined;
 pub var faceBuffers: [settings.highestSupportedLod + 1]graphics.LargeBuffer(FaceData) = undefined;
 pub var lightBuffers: [settings.highestSupportedLod + 1]graphics.LargeBuffer(u32) = undefined;
 pub var chunkBuffer: graphics.LargeBuffer(ChunkData) = undefined;
@@ -85,7 +62,6 @@ pub fn init() void {
 		"assets/cubyz/shaders/chunks/chunk_vertex.vert",
 		"assets/cubyz/shaders/chunks/chunk_fragment.frag",
 		"",
-		&uniforms,
 		graphics.VertexArray.EmptyVertex,
 		.{
 			.bindings = &.{
@@ -110,8 +86,7 @@ pub fn init() void {
 	transparentPipeline = graphics.Pipeline.init(
 		"assets/cubyz/shaders/chunks/chunk_vertex.vert",
 		"assets/cubyz/shaders/chunks/transparent_fragment.frag",
-		"#define transparent\n",
-		&transparentUniforms,
+		"",
 		graphics.VertexArray.EmptyVertex,
 		.{
 			.bindings = &.{
@@ -140,7 +115,7 @@ pub fn init() void {
 			.pushConstantSize = @sizeOf(Uniforms),
 		},
 	);
-	commandPipeline = graphics.ComputePipeline.init("assets/cubyz/shaders/chunks/fillIndirectBuffer.comp", "", &commandUniforms, .{
+	commandPipeline = graphics.ComputePipeline.init("assets/cubyz/shaders/chunks/fillIndirectBuffer.comp", "", .{
 		.bindings = &.{
 			.ssbo(6, .{.compute = true}),
 			.ssbo(8, .{.compute = true}),
@@ -152,7 +127,6 @@ pub fn init() void {
 		"assets/cubyz/shaders/chunks/occlusionTestVertex.vert",
 		"assets/cubyz/shaders/chunks/occlusionTestFragment.frag",
 		"",
-		null,
 		graphics.VertexArray.EmptyVertex,
 		.{
 			.bindings = &.{
@@ -180,15 +154,15 @@ pub fn init() void {
 		rawData[i] = @as(u32, @intCast(i))/6*4 + lut[i%6];
 	}
 
-	vao = .init(graphics.VertexArray.EmptyVertex, &.{}, &rawData);
+	vertexArray = .init(graphics.VertexArray.EmptyVertex, &.{}, &rawData);
 
 	for (0..settings.highestSupportedLod + 1) |i| {
-		faceBuffers[i].init(main.globalAllocator, 1 << 20, 3, .{});
-		lightBuffers[i].init(main.globalAllocator, 1 << 20, 10, .{});
+		faceBuffers[i].init(main.globalAllocator, 1 << 20, .{});
+		lightBuffers[i].init(main.globalAllocator, 1 << 20, .{});
 	}
-	chunkBuffer.init(main.globalAllocator, 1 << 20, 6, .{});
-	commandBuffer.init(main.globalAllocator, 1 << 10, 8, .{.extraUsageFlags = c.VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT});
-	chunkIDBuffer.init(main.globalAllocator, 1 << 20, 9, .{});
+	chunkBuffer.init(main.globalAllocator, 1 << 20, .{});
+	commandBuffer.init(main.globalAllocator, 1 << 10, .{.extraUsageFlags = c.VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT});
+	chunkIDBuffer.init(main.globalAllocator, 1 << 20, .{});
 }
 
 pub fn deinit() void {
@@ -196,7 +170,7 @@ pub fn deinit() void {
 	transparentPipeline.deinit();
 	occlusionTestPipeline.deinit();
 	commandPipeline.deinit();
-	vao.deinit();
+	vertexArray.deinit();
 	for (0..settings.highestSupportedLod + 1) |i| {
 		faceBuffers[i].deinit();
 		lightBuffers[i].deinit();
@@ -206,48 +180,19 @@ pub fn deinit() void {
 	chunkIDBuffer.deinit();
 }
 
-pub fn beginRender() void {
-	for (0..settings.highestSupportedLod + 1) |i| {
-		faceBuffers[i].beginRender();
-		lightBuffers[i].beginRender();
-	}
-	chunkBuffer.beginRender();
-	commandBuffer.beginRender();
-	chunkIDBuffer.beginRender();
-}
-
-pub fn endRender() void {
-	for (0..settings.highestSupportedLod + 1) |i| {
-		faceBuffers[i].endRender();
-		lightBuffers[i].endRender();
-	}
-	chunkBuffer.endRender();
-	commandBuffer.endRender();
-	chunkIDBuffer.endRender();
-}
-
-fn bindCommonUniforms(vulkanUniforms: *Uniforms, locations: *UniformStruct, ambient: Vec3f, contrast: f32) void {
+fn bindCommonUniforms(vulkanUniforms: *Uniforms, ambient: Vec3f, contrast: f32) void {
 	vulkanUniforms.reflectionMapSize = renderer.reflectionCubeMapSize;
 	vulkanUniforms.contrast = contrast;
 	vulkanUniforms.lodDistance = main.settings.@"lod0.5Distance";
 	vulkanUniforms.ambientLight = ambient;
 	vulkanUniforms.zNear = renderer.zNear;
 	vulkanUniforms.zFar = renderer.zFar;
-
-	if (!main.settings.launch_config.vulkanTestingMode) {
-		c.glUniform1f(locations.reflectionMapSize, renderer.reflectionCubeMapSize);
-		c.glUniform1f(locations.contrast, contrast);
-		c.glUniform1f(locations.lodDistance, main.settings.@"lod0.5Distance");
-		c.glUniform3f(locations.ambientLight, ambient[0], ambient[1], ambient[2]);
-		c.glUniform1f(locations.zNear, renderer.zNear);
-		c.glUniform1f(locations.zFar, renderer.zFar);
-	}
 }
 
 fn bindVulkan(selectedPipeline: graphics.Pipeline, commands: graphics.CommandBuffer, currentFrame: *graphics.vulkan.Frame, frameUbo: ?graphics.frame_uniforms.StaticUbo, vulkanUniforms: *Uniforms, lod: usize) void {
 	commands.bindPipeline(currentFrame, selectedPipeline, null);
 	commands.pushConstants(selectedPipeline, vulkanUniforms);
-	commands.bindVertexArray(vao);
+	commands.bindVertexArray(vertexArray);
 	commands.bindDescriptors(selectedPipeline, &.{
 		.{.image = .{.binding = 0, .image = main.blocks.meshes.blockTextureArray.?.vulkanImage}},
 		.{.image = .{.binding = 1, .image = main.blocks.meshes.emissionTextureArray.?.vulkanImage}},
@@ -269,54 +214,35 @@ fn bindVulkan(selectedPipeline: graphics.Pipeline, commands: graphics.CommandBuf
 }
 
 pub fn bindShaderAndUniforms(commands: graphics.CommandBuffer, currentFrame: *graphics.vulkan.Frame, frameUbo: ?graphics.frame_uniforms.StaticUbo, ambient: Vec3f, contrast: f32, lod: usize) void {
-	if (!main.settings.launch_config.vulkanTestingMode) {
-		pipeline.bind(null);
-		vao.bind();
-	}
-
 	var vulkanUniforms: Uniforms = undefined;
-	bindCommonUniforms(&vulkanUniforms, &uniforms, ambient, contrast);
+	vulkanUniforms.fog = std.mem.zeroes(graphics.Fog.GlslData);
+	bindCommonUniforms(&vulkanUniforms, ambient, contrast);
 
-	if (main.settings.launch_config.vulkanTestingMode) {
-		bindVulkan(pipeline, commands, currentFrame, frameUbo, &vulkanUniforms, lod);
-	}
+	bindVulkan(pipeline, commands, currentFrame, frameUbo, &vulkanUniforms, lod);
 }
 
 pub fn bindTransparentShaderAndUniforms(commands: graphics.CommandBuffer, currentFrame: *graphics.vulkan.Frame, frameUbo: ?graphics.frame_uniforms.StaticUbo, depthTexture: graphics.vulkan.Image, ambient: Vec3f, contrast: f32, lod: usize) void {
-	if (!main.settings.launch_config.vulkanTestingMode) {
-		transparentPipeline.bind(null);
-		c.glUniform3fv(transparentUniforms.@"fog.color", 1, @ptrCast(&game.world.?.dayTime.fog.fogColor));
-		c.glUniform1f(transparentUniforms.@"fog.density", game.world.?.dayTime.fog.density);
-		c.glUniform1f(transparentUniforms.@"fog.fogLower", game.world.?.dayTime.fog.fogLower);
-		c.glUniform1f(transparentUniforms.@"fog.fogHigher", game.world.?.dayTime.fog.fogHigher);
-		vao.bind();
-	}
-
 	var vulkanUniforms: Uniforms = undefined;
 	vulkanUniforms.fog = game.world.?.dayTime.fog.toGlsl();
 
-	bindCommonUniforms(&vulkanUniforms, &transparentUniforms, ambient, contrast);
+	bindCommonUniforms(&vulkanUniforms, ambient, contrast);
 
-	if (main.settings.launch_config.vulkanTestingMode) {
-		bindVulkan(transparentPipeline, commands, currentFrame, frameUbo, &vulkanUniforms, lod);
-		commands.bindDescriptors(transparentPipeline, &.{
-			.{.image = .{.binding = 5, .image = depthTexture}},
-		});
-	}
-}
-
-fn bindBuffers(lod: usize) void {
-	faceBuffers[lod].ssbo.bind(faceBuffers[lod].binding);
-	lightBuffers[lod].ssbo.bind(lightBuffers[lod].binding);
+	bindVulkan(transparentPipeline, commands, currentFrame, frameUbo, &vulkanUniforms, lod);
+	commands.bindDescriptors(transparentPipeline, &.{
+		.{.image = .{.binding = 5, .image = depthTexture}},
+	});
 }
 
 pub fn drawChunksIndirect(currentFrame: *graphics.vulkan.Frame, currentFrameBuffer: *graphics.FrameBuffer, chunkIds: *const [main.settings.highestSupportedLod + 1]main.ListManaged(u32), ambient: Vec3f, transparent: bool) void {
 	for (0..chunkIds.len) |i| {
 		const lod = if (transparent) main.settings.highestSupportedLod - i else i;
-		if (!main.settings.launch_config.vulkanTestingMode) {
-			bindBuffers(lod);
+		// Each occlusion box consumes six quads. Opaque chunks reserve eight indirect commands.
+		const commandsPerChunk: u32 = if (transparent) 1 else 8;
+		const maxChunks = @min(maxQuadsInIndexBuffer/6, graphics.vulkan.deviceProperties.v10.limits.maxDrawIndirectCount/commandsPerChunk);
+		var batches = std.mem.window(u32, chunkIds[lod].items, maxChunks, maxChunks);
+		while (batches.next()) |batch| {
+			drawChunksOfLod(currentFrame, currentFrameBuffer, batch, ambient, transparent, lod);
 		}
-		drawChunksOfLod(currentFrame, currentFrameBuffer, chunkIds[lod].items, ambient, transparent, lod);
 	}
 }
 
@@ -334,86 +260,11 @@ fn drawChunksOfLod(currentFrame: *graphics.vulkan.Frame, currentFrameBuffer: *gr
 		.size = @intCast(chunkIDs.len),
 		.lodDistance = main.settings.@"lod0.5Distance",
 		.isTransparent = if (transparent) c.VK_TRUE else c.VK_FALSE,
-		.onlyDrawPreviouslyInvisible = undefined,
+		.onlyDrawPreviouslyInvisible = c.VK_FALSE,
 	};
 	if (!transparent) {
-		vulkanUniforms.onlyDrawPreviouslyInvisible = c.VK_FALSE;
-
-		if (main.settings.launch_config.vulkanTestingMode) {
-			currentFrame.renderCommands.endRendering();
-			defer currentFrameBuffer.bindAndClear(currentFrame.renderCommands, .{.clearColor = .load, .clearDepth = .load, .transitionImageLayout = false});
-
-			currentFrame.renderCommands.bindComputePipeline(commandPipeline);
-			currentFrame.renderCommands.pushConstants(commandPipeline, &vulkanUniforms);
-			currentFrame.renderCommands.bindDescriptors(commandPipeline, &.{
-				.{.ssbo = .{.binding = 6, .ssbo = chunkBuffer.ssbo}},
-				.{.ssbo = .{.binding = 8, .ssbo = commandBuffer.ssbo}},
-				.{.ssbo = .{.binding = 9, .ssbo = chunkIDBuffer.ssbo}},
-			});
-			graphics.frame_uniforms.bindToPipeline(currentFrame.renderCommands, commandPipeline);
-			currentFrame.renderCommands.dispatchCompute(@intCast(@divCeil(chunkIDs.len, 64)), 1, 1);
-			currentFrame.renderCommands.pipelineBarrier(.{.bufferMemoryBarriers = &.{.{
-				.sType = c.VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
-				.srcStageMask = c.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-				.srcAccessMask = c.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-				.dstStageMask = c.VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
-				.dstAccessMask = c.VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
-				.buffer = commandBuffer.ssbo.buffer.?.handle,
-				.offset = 0,
-				.size = c.VK_WHOLE_SIZE,
-			}}});
-		} else {
-			commandPipeline.bind();
-			c.glUniform1i(commandUniforms.onlyDrawPreviouslyInvisible, 0);
-			c.glUniform1f(commandUniforms.lodDistance, main.settings.@"lod0.5Distance");
-			c.glUniform1ui(commandUniforms.chunkIDIndex, chunkIDAllocation.start);
-			c.glUniform1ui(commandUniforms.commandIndexStart, allocation.start);
-			c.glUniform1ui(commandUniforms.size, @intCast(chunkIDs.len));
-			c.glUniform1i(commandUniforms.isTransparent, @intFromBool(transparent));
-			c.glDispatchCompute(@intCast(@divCeil(chunkIDs.len, 64)), 1, 1);
-			c.glMemoryBarrier(c.GL_SHADER_STORAGE_BARRIER_BIT | c.GL_COMMAND_BARRIER_BIT);
-		}
-
-		bindShaderAndUniforms(if (main.settings.launch_config.vulkanTestingMode) currentFrame.renderCommands else undefined, currentFrame, null, ambient, main.settings.blockContrast, lod);
-		if (main.settings.launch_config.vulkanTestingMode) {
-			currentFrame.renderCommands.drawIndexedIndirect(commandBuffer.ssbo.buffer.?, @as(usize, allocation.start)*@sizeOf(IndirectData), drawCallsEstimate, @sizeOf(IndirectData));
-		} else {
-			c.glBindBuffer(c.GL_DRAW_INDIRECT_BUFFER, commandBuffer.ssbo.bufferID);
-			c.glMultiDrawElementsIndirect(c.GL_TRIANGLES, c.GL_UNSIGNED_INT, @ptrFromInt(allocation.start*@sizeOf(IndirectData)), drawCallsEstimate, 0);
-		}
-	}
-
-	// Occlusion tests:
-	if (main.settings.launch_config.vulkanTestingMode) {
-		currentFrame.renderCommands.bindPipeline(currentFrame, occlusionTestPipeline, null);
-		currentFrame.renderCommands.bindDescriptors(occlusionTestPipeline, &.{
-			.{.ssbo = .{.binding = 6, .ssbo = chunkBuffer.ssbo}},
-			.{.ssbo = .{.binding = 9, .ssbo = chunkIDBuffer.ssbo}},
-		});
-		main.graphics.frame_uniforms.bindToPipeline(currentFrame.renderCommands, occlusionTestPipeline);
-		currentFrame.renderCommands.bindVertexArray(vao);
-		currentFrame.renderCommands.drawIndexed(@intCast(6*6*chunkIDs.len), .{.firstVertex = chunkIDAllocation.start*24});
 		currentFrame.renderCommands.endRendering();
-		currentFrame.renderCommands.pipelineBarrier(.{.bufferMemoryBarriers = &.{.{
-			.sType = c.VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
-			.srcStageMask = c.VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-			.srcAccessMask = c.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-			.dstStageMask = c.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-			.dstAccessMask = c.VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
-			.buffer = chunkBuffer.ssbo.buffer.?.handle,
-			.offset = 0,
-			.size = c.VK_WHOLE_SIZE,
-		}}});
-	} else {
-		occlusionTestPipeline.bind(null);
-		vao.bind();
-		c.glDrawElementsBaseVertex(c.GL_TRIANGLES, @intCast(6*6*chunkIDs.len), c.GL_UNSIGNED_INT, null, chunkIDAllocation.start*24);
-		c.glMemoryBarrier(c.GL_SHADER_STORAGE_BARRIER_BIT);
-	}
 
-	// Draw again:
-	vulkanUniforms.onlyDrawPreviouslyInvisible = c.VK_TRUE;
-	if (main.settings.launch_config.vulkanTestingMode) {
 		currentFrame.renderCommands.bindComputePipeline(commandPipeline);
 		currentFrame.renderCommands.pushConstants(commandPipeline, &vulkanUniforms);
 		currentFrame.renderCommands.bindDescriptors(commandPipeline, &.{
@@ -435,29 +286,74 @@ fn drawChunksOfLod(currentFrame: *graphics.vulkan.Frame, currentFrameBuffer: *gr
 		}}});
 
 		currentFrameBuffer.bindAndClear(currentFrame.renderCommands, .{.clearColor = .load, .clearDepth = .load, .transitionImageLayout = false});
-	} else {
-		commandPipeline.bind();
-		c.glUniform1i(commandUniforms.onlyDrawPreviouslyInvisible, 1);
-		c.glUniform1f(commandUniforms.lodDistance, main.settings.@"lod0.5Distance");
-		c.glUniform1ui(commandUniforms.chunkIDIndex, chunkIDAllocation.start);
-		c.glUniform1ui(commandUniforms.commandIndexStart, allocation.start);
-		c.glUniform1ui(commandUniforms.size, @intCast(chunkIDs.len));
-		c.glUniform1i(commandUniforms.isTransparent, @intFromBool(transparent));
-		c.glDispatchCompute(@intCast(@divCeil(chunkIDs.len, 64)), 1, 1);
-		c.glMemoryBarrier(c.GL_SHADER_STORAGE_BARRIER_BIT | c.GL_COMMAND_BARRIER_BIT);
+		bindShaderAndUniforms(currentFrame.renderCommands, currentFrame, null, ambient, main.settings.blockContrast, lod);
+		currentFrame.renderCommands.drawIndexedIndirect(commandBuffer.ssbo.buffer.?, @as(usize, allocation.start)*@sizeOf(IndirectData), drawCallsEstimate, @sizeOf(IndirectData));
 	}
 
+	// Occlusion tests:
+	currentFrame.renderCommands.bindPipeline(currentFrame, occlusionTestPipeline, null);
+	currentFrame.renderCommands.bindDescriptors(occlusionTestPipeline, &.{
+		.{.ssbo = .{.binding = 6, .ssbo = chunkBuffer.ssbo}},
+		.{.ssbo = .{.binding = 9, .ssbo = chunkIDBuffer.ssbo}},
+	});
+	main.graphics.frame_uniforms.bindToPipeline(currentFrame.renderCommands, occlusionTestPipeline);
+	currentFrame.renderCommands.bindVertexArray(vertexArray);
+	currentFrame.renderCommands.drawIndexed(@intCast(6*6*chunkIDs.len), .{.firstVertex = chunkIDAllocation.start*24});
+	currentFrame.renderCommands.endRendering();
+	currentFrame.renderCommands.pipelineBarrier(.{
+		.bufferMemoryBarriers = &.{.{
+			.sType = c.VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+			// Both occlusion stages mark visible chunks. The previous draw must also
+			// finish reading the indirect commands before compute rewrites them.
+			.srcStageMask = c.VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | c.VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | c.VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+			.srcAccessMask = c.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+			.dstStageMask = c.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+			.dstAccessMask = c.VK_ACCESS_2_SHADER_STORAGE_READ_BIT | c.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+			.buffer = chunkBuffer.ssbo.buffer.?.handle,
+			.offset = 0,
+			.size = c.VK_WHOLE_SIZE,
+		}},
+	});
+
+	// Draw again:
+	vulkanUniforms.onlyDrawPreviouslyInvisible = c.VK_TRUE;
+	currentFrame.renderCommands.bindComputePipeline(commandPipeline);
+	currentFrame.renderCommands.pushConstants(commandPipeline, &vulkanUniforms);
+	currentFrame.renderCommands.bindDescriptors(commandPipeline, &.{
+		.{.ssbo = .{.binding = 6, .ssbo = chunkBuffer.ssbo}},
+		.{.ssbo = .{.binding = 8, .ssbo = commandBuffer.ssbo}},
+		.{.ssbo = .{.binding = 9, .ssbo = chunkIDBuffer.ssbo}},
+	});
+	graphics.frame_uniforms.bindToPipeline(currentFrame.renderCommands, commandPipeline);
+	currentFrame.renderCommands.dispatchCompute(@intCast(@divCeil(chunkIDs.len, 64)), 1, 1);
+	currentFrame.renderCommands.pipelineBarrier(.{.bufferMemoryBarriers = &.{.{
+		.sType = c.VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+		.srcStageMask = c.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+		.srcAccessMask = c.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+		.dstStageMask = c.VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+		.dstAccessMask = c.VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
+		.buffer = commandBuffer.ssbo.buffer.?.handle,
+		.offset = 0,
+		.size = c.VK_WHOLE_SIZE,
+	}, .{
+		.sType = c.VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+		.srcStageMask = c.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+		.srcAccessMask = c.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+		.dstStageMask = c.VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | c.VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | c.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+		.dstAccessMask = c.VK_ACCESS_2_SHADER_STORAGE_READ_BIT | c.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+		.buffer = chunkBuffer.ssbo.buffer.?.handle,
+		.offset = 0,
+		.size = c.VK_WHOLE_SIZE,
+	}}});
+
+	currentFrameBuffer.bindAndClear(currentFrame.renderCommands, .{.clearColor = .load, .clearDepth = .load, .transitionImageLayout = false});
+
 	if (transparent) {
-		bindTransparentShaderAndUniforms(if (main.settings.launch_config.vulkanTestingMode) currentFrame.renderCommands else undefined, currentFrame, null, currentFrameBuffer.depth, ambient, main.settings.blockContrast, lod);
+		bindTransparentShaderAndUniforms(currentFrame.renderCommands, currentFrame, null, currentFrameBuffer.depth, ambient, main.settings.blockContrast, lod);
 	} else {
-		bindShaderAndUniforms(if (main.settings.launch_config.vulkanTestingMode) currentFrame.renderCommands else undefined, currentFrame, null, ambient, main.settings.blockContrast, lod);
+		bindShaderAndUniforms(currentFrame.renderCommands, currentFrame, null, ambient, main.settings.blockContrast, lod);
 	}
-	if (main.settings.launch_config.vulkanTestingMode) {
-		currentFrame.renderCommands.drawIndexedIndirect(commandBuffer.ssbo.buffer.?, @as(usize, allocation.start)*@sizeOf(IndirectData), drawCallsEstimate, @sizeOf(IndirectData));
-	} else {
-		c.glBindBuffer(c.GL_DRAW_INDIRECT_BUFFER, commandBuffer.ssbo.bufferID);
-		c.glMultiDrawElementsIndirect(c.GL_TRIANGLES, c.GL_UNSIGNED_INT, @ptrFromInt(allocation.start*@sizeOf(IndirectData)), drawCallsEstimate, 0);
-	}
+	currentFrame.renderCommands.drawIndexedIndirect(commandBuffer.ssbo.buffer.?, @as(usize, allocation.start)*@sizeOf(IndirectData), drawCallsEstimate, @sizeOf(IndirectData));
 }
 
 pub const FaceData = extern struct {
@@ -684,8 +580,8 @@ pub const ChunkMesh = struct { // MARK: ChunkMesh
 	lastTransparentUpdatePos: Vec3i = Vec3i{0, 0, 0},
 
 	needsLightRefresh: std.atomic.Value(bool) = .init(false),
-	needsMeshUpdate: bool = false,
-	finishedMeshing: bool = false, // Must be synced with node.finishedMeshing in mesh_storage.zig
+	needsMeshUpdate: Atomic(bool) = .init(false),
+	lightingStarted: Atomic(bool) = .init(false),
 	finishedLighting: bool = false,
 	litNeighbors: Atomic(u32) = .init(0),
 	mutex: main.utils.Mutex = .{},
@@ -749,7 +645,7 @@ pub const ChunkMesh = struct { // MARK: ChunkMesh
 		return self.opaqueMesh.vertexCount == 0 and self.transparentMesh.vertexCount == 0;
 	}
 
-	fn initLight(self: *ChunkMesh, lightRefreshList: *main.ListManaged(chunk.ChunkPosition)) void {
+	fn initLight(self: *ChunkMesh, lightStartMap: *main.server.terrain.light_map.LightMapFragment, lightRefreshList: *main.ListManaged(chunk.ChunkPosition)) void {
 		self.mutex.lock();
 		var lightEmittingBlocks = main.ListManaged(chunk.BlockPos).init(main.stackAllocator);
 		defer lightEmittingBlocks.deinit();
@@ -759,11 +655,10 @@ pub const ChunkMesh = struct { // MARK: ChunkMesh
 		}
 		self.mutex.unlock();
 		self.lightingData[0].propagateLights(lightEmittingBlocks.items, true, lightRefreshList);
-		sunLight: {
+		{
 			var allSun: bool = self.chunk.data.palette().len == 1 and self.chunk.data.palette()[0].load(.unordered).typ == 0;
 			var sunStarters: [chunk.chunkSize*chunk.chunkSize]chunk.BlockPos = undefined;
 			var index: usize = 0;
-			const lightStartMap = mesh_storage.getLightMapPiece(self.pos.wx, self.pos.wy, self.pos.voxelSize) orelse break :sunLight;
 			var x: u8 = 0;
 			while (x < chunk.chunkSize) : (x += 1) {
 				var y: u8 = 0;
@@ -788,11 +683,16 @@ pub const ChunkMesh = struct { // MARK: ChunkMesh
 	}
 
 	pub fn generateLightingData(self: *ChunkMesh) error{ AlreadyStored, NoLongerNeeded }!void {
-		try mesh_storage.addMeshToStorage(self);
+		const map = try mesh_storage.addMeshToStorage(self) orelse return;
+		self.startLighting(map);
+	}
 
+	fn startLighting(self: *ChunkMesh, map: *main.server.terrain.light_map.LightMapFragment) void {
+		// A queued position may be occupied by a newly loaded mesh.
+		if (self.lightingStarted.swap(true, .acq_rel)) return;
 		var lightRefreshList = main.ListManaged(chunk.ChunkPosition).init(main.stackAllocator);
 		defer lightRefreshList.deinit();
-		self.initLight(&lightRefreshList);
+		self.initLight(map, &lightRefreshList);
 
 		self.mutex.lock();
 		self.finishedLighting = true;
@@ -1524,14 +1424,19 @@ pub const ChunkMesh = struct { // MARK: ChunkMesh
 	// MARK: light refresh
 	// --------------------------------------------------------------------------------------------
 
+	pub fn scheduleInitialLighting(pos: chunk.ChunkPosition) void {
+		LightRefreshTask.schedule(pos, true);
+	}
+
 	pub fn scheduleLightRefresh(pos: chunk.ChunkPosition) void {
 		if (mesh_storage.getMesh(pos)) |mesh| {
 			mesh.needsLightRefresh.store(true, .release);
 		}
-		LightRefreshTask.schedule(pos);
+		LightRefreshTask.schedule(pos, false);
 	}
 	const LightRefreshTask = struct {
 		pos: chunk.ChunkPosition,
+		initial: bool,
 
 		pub const vtable = main.utils.ThreadPool.VTable{
 			.getPriority = main.meta.castFunctionSelfToAnyopaque(getPriority),
@@ -1541,10 +1446,11 @@ pub const ChunkMesh = struct { // MARK: ChunkMesh
 			.taskType = .misc,
 		};
 
-		pub fn schedule(pos: chunk.ChunkPosition) void {
+		pub fn schedule(pos: chunk.ChunkPosition, initial: bool) void {
 			const task = main.globalAllocator.create(LightRefreshTask);
 			task.* = .{
 				.pos = pos,
+				.initial = initial,
 			};
 			main.threadPool.addTask(task, &vtable);
 		}
@@ -1561,6 +1467,10 @@ pub const ChunkMesh = struct { // MARK: ChunkMesh
 		pub fn run(self: *LightRefreshTask) void {
 			defer main.globalAllocator.destroy(self);
 			const mesh = mesh_storage.getMesh(self.pos) orelse return;
+			if (self.initial) {
+				const map = mesh_storage.pendingLightMap(mesh) orelse return;
+				return mesh.startLighting(map);
+			}
 			if (mesh.needsLightRefresh.swap(false, .acq_rel)) {
 				mesh.mutex.lock();
 				mesh.finishData();
@@ -1592,19 +1502,20 @@ pub const ChunkMesh = struct { // MARK: ChunkMesh
 			@memcpy(self.lightList, lightList.items);
 			self.finishedLightingMeshData = true;
 		}
-
-		self.min = @min(self.opaqueMesh.min, self.transparentMesh.min);
-		self.max = @max(self.opaqueMesh.max, self.transparentMesh.max);
 	}
 
 	// --------------------------------------------------------------------------------------------
 	// MARK: data upload
 	// --------------------------------------------------------------------------------------------
 
-	pub fn uploadData(self: *ChunkMesh) void {
-		if (!self.meshUploadMutex.tryLock()) return;
+	pub fn tryUploadData(self: *ChunkMesh) bool {
+		if (!self.meshUploadMutex.tryLock()) return false;
 		defer self.meshUploadMutex.unlock();
-		if (!self.finishedLightingMeshData) return;
+		if (!self.finishedLightingMeshData) return false;
+
+		// Publish bounds with the matching geometry on the render thread.
+		self.min = @min(self.opaqueMesh.min, self.transparentMesh.min);
+		self.max = @max(self.opaqueMesh.max, self.transparentMesh.max);
 
 		self.opaqueMesh.uploadData(self.isNeighborLod);
 		self.transparentMesh.uploadData(self.isNeighborLod);
@@ -1613,6 +1524,7 @@ pub const ChunkMesh = struct { // MARK: ChunkMesh
 		lightBuffers[std.math.log2_int(u32, self.pos.voxelSize)].uploadData(self.lightList, &self.lightAllocation);
 
 		self.uploadChunkPosition();
+		return true;
 	}
 
 	fn uploadChunkPosition(self: *ChunkMesh) void {

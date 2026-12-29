@@ -13,7 +13,6 @@ const GuiWindow = gui.GuiWindow;
 const Button = @import("../components/Button.zig");
 const HorizontalList = @import("../components/HorizontalList.zig");
 const Label = @import("../components/Label.zig");
-const TextInput = @import("../components/TextInput.zig");
 const VerticalList = @import("../components/VerticalList.zig");
 
 pub var window = GuiWindow{
@@ -49,40 +48,20 @@ pub fn deinit() void {
 }
 
 pub fn openWorld(name: []const u8) !void {
+	if (main.game.world != null or gui.windowlist.connecting.isPending()) return error.AlreadyConnecting;
+	const worldPath = main.stackAllocator.print("saves/{s}/world.zig.zon", .{name});
+	defer main.stackAllocator.free(worldPath);
+	if (!main.files.cubyzDir().hasFile(worldPath)) return error.WorldNotFound;
+
 	const clientConnection = ConnectionManager.init(0, .{}) catch |err| {
 		std.log.err("Encountered error while opening connection: {s}", .{@errorName(err)});
 		return err;
 	};
 	errdefer clientConnection.deinit();
 
-	const worldPath = main.stackAllocator.print("saves/{s}/world.zig.zon", .{name});
-	defer main.stackAllocator.free(worldPath);
-	if (!main.files.cubyzDir().hasFile(worldPath)) {
-		std.log.err("Could not find world \"{s}\", searched in \"{s}/{s}\"", .{name, main.files.cubyzDirStr(), worldPath});
-		return error.WorldNotFound;
-	}
-
 	std.log.info("Opening world {s}", .{name});
-	main.server.startAndCreateThread(name, clientConnection.localPort, mode);
-
-	while (!main.server.running.load(.acquire)) {
-		main.io.sleep(.fromMilliseconds(1), .awake) catch {};
-		main.heap.garbage_collection.syncPoint();
-	}
-	const ipPort = main.stackAllocator.print("127.0.0.1:{}", .{main.server.connectionManager.localPort});
-	defer main.stackAllocator.free(ipPort);
-	const zon = main.game.testWorld.init(ipPort, clientConnection) catch |err| {
-		std.log.err("Encountered error while opening world: {s}", .{@errorName(err)});
-		return err;
-	};
-	main.game.testWorld.finishHandshake(zon) catch |err| {
-		std.log.err("Encountered error while opening world: {s}", .{@errorName(err)});
-		return err;
-	};
-	for (gui.openWindows.items) |openWindow| {
-		gui.closeWindowFromRef(openWindow);
-	}
-	gui.openHud();
+	try main.server.startAndCreateThread(name, clientConnection.localPort, mode);
+	gui.windowlist.connecting.startLocal(clientConnection);
 }
 
 fn openWorldWrap(index: usize) void { // TODO: Improve this situation. Maybe it makes sense to always use 2 arguments in the Callback.

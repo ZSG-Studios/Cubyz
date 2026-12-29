@@ -20,9 +20,10 @@ pub var window = GuiWindow{
 const padding: f32 = 8;
 const width: f32 = 280;
 
-const State = enum(u8) { connecting, connected, failed, cancelled };
+const State = enum(u8) { startingServer, connecting, connected, failed, cancelled };
 
 var connectionManager: ?*ConnectionManager = null;
+var source: enum { multiplayer, local, restart } = .multiplayer;
 var ip: []const u8 = "";
 var connectFuture: ?std.Io.Future(void) = null;
 var handshakeZon: main.ZonElement = undefined;
@@ -32,8 +33,15 @@ var errorMessage: []const u8 = "";
 fn connectFromNewThread() void {
 	main.initThreadLocals();
 	defer main.deinitThreadLocals();
+	connect();
+}
 
-	handshakeZon = main.game.testWorld.init(ip, connectionManager.?) catch |err| {
+fn connect() void {
+	const result = switch (source) {
+		.restart => main.game.testWorld.waitForHandshake(),
+		.local, .multiplayer => main.game.testWorld.init(ip, connectionManager.?),
+	};
+	handshakeZon = result catch |err| {
 		if (err == error.Canceled) {
 			state.store(.cancelled, .release);
 		} else {
@@ -45,23 +53,69 @@ fn connectFromNewThread() void {
 	state.store(.connected, .release);
 }
 
-pub fn start(_ip: []const u8, manager: *ConnectionManager) void {
-	ip = main.globalAllocator.dupe(u8, _ip);
+pub fn isPending() bool {
+	return connectionManager != null;
+}
+
+pub fn isOpeningWorld() bool {
+	return source != .multiplayer and isPending();
+}
+
+pub fn startLocal(manager: *ConnectionManager) void {
+	source = .local;
 	connectionManager = manager;
-	state = .init(.connecting);
+	state = .init(.startingServer);
+	for (gui.openWindows.items) |openWindow| gui.closeWindowFromRef(openWindow);
+	gui.windowlist.loading.show(.opening);
+}
+
+pub fn restart(manager: *ConnectionManager) void {
+	source = .restart;
+	connectionManager = manager;
+	gui.windowlist.loading.show(.opening);
+	startHandshake("");
+}
+
+pub fn start(_ip: []const u8, manager: *ConnectionManager) void {
+	source = .multiplayer;
+	connectionManager = manager;
 	gui.openModalWindowFromRef(&window);
+	startHandshake(_ip);
+}
+
+fn startHandshake(address: []const u8) void {
+	ip = main.globalAllocator.dupe(u8, address);
+	state = .init(.connecting);
 	connectFuture = main.io.concurrent(connectFromNewThread, .{}) catch |err| blk: {
-		std.log.err("Error spawning connect task: {s}. Doing it in the current thread instead.", .{@errorName(err)});
-		connectFromNewThread();
+		if (source == .restart) main.game.testWorld.conn.deinit();
+		errorMessage = @errorName(err);
+		state.store(.failed, .release);
 		break :blk null;
 	};
 }
 
-fn cancel() void {
+pub fn cancel() void {
+	if (connectionManager == null) return;
 	if (connectFuture) |*future| {
 		_ = future.cancel(main.io);
 		connectFuture = null;
 	}
+	// The worker may have published the handshake just before cancellation.
+	if (state.load(.acquire) == .connected) main.game.testWorld.abortHandshake();
+	state.store(.cancelled, .release);
+	if (source != .multiplayer) main.server.requestStop();
+}
+
+pub fn deinit() void {
+	// The GUI may shut down before the queued modal has even opened.
+	if (connectionManager) |manager| {
+		cancel();
+		if (source != .multiplayer) main.server.stop(.stopAndWait);
+		manager.deinit();
+		connectionManager = null;
+	}
+	main.globalAllocator.free(ip);
+	ip = "";
 }
 
 pub fn onOpen() void {
@@ -75,18 +129,28 @@ pub fn onOpen() void {
 }
 
 pub fn onClose() void {
-	std.debug.assert(connectFuture == null);
-	if (ip.len != 0) {
-		main.globalAllocator.free(ip);
-		ip = "";
-	}
+	deinit();
 	if (window.rootComponent) |*comp| {
 		comp.deinit();
+		window.rootComponent = null;
 	}
 }
 
-pub fn update() void {
+/// Run before acquiring a frame, including when the window is minimized.
+pub fn poll() void {
+	if (connectionManager == null) return;
 	stateSwitch: switch (state.load(.acquire)) {
+		.startingServer => {
+			const ready = main.server.pollStartup() catch |err| {
+				errorMessage = @errorName(err);
+				state.store(.failed, .release);
+				continue :stateSwitch .failed;
+			};
+			if (!ready) return;
+			const address = main.stackAllocator.print("127.0.0.1:{}", .{main.server.connectionManager.localPort});
+			defer main.stackAllocator.free(address);
+			startHandshake(address);
+		},
 		.connecting => {},
 		.connected => {
 			if (connectFuture) |*future| {
@@ -98,28 +162,44 @@ pub fn update() void {
 				state.store(.failed, .release);
 				continue :stateSwitch .failed;
 			};
-			gui.closeWindowFromRef(&window);
-			main.globalAllocator.free(settings.lastUsedIPAddress);
-			settings.lastUsedIPAddress = main.globalAllocator.dupe(u8, ip);
-			settings.save();
-			for (gui.openWindows.items) |openWindow| {
-				gui.closeWindowFromRef(openWindow);
+			connectionManager = null; // The world now owns it.
+			if (source == .multiplayer) {
+				main.globalAllocator.free(settings.lastUsedIPAddress);
+				settings.lastUsedIPAddress = main.globalAllocator.dupe(u8, ip);
+				settings.save();
 			}
-			gui.openHud();
+			main.globalAllocator.free(ip);
+			ip = "";
+			for (gui.openWindows.items) |openWindow| gui.closeWindowFromRef(openWindow);
+			// A queued dialog may not have reached its first frame yet.
+			gui.closeWindowFromRef(if (source == .multiplayer) &window else &gui.windowlist.loading.window);
+			gui.beginWorld();
 		},
-		.failed => {
+		.failed, .cancelled => |result| {
 			if (connectFuture) |*future| {
 				_ = future.await(main.io);
 				connectFuture = null;
 			}
-			gui.closeWindowFromRef(&window);
-			gui.windowlist.multiplayer_join.restoreConnection(connectionManager.?);
-			main.gui.windowlist.notification.raiseNotification("Encountered error while opening world: {s}", .{errorMessage});
-			errorMessage = "";
-		},
-		.cancelled => {
-			gui.closeWindowFromRef(&window);
-			gui.windowlist.multiplayer_join.restoreConnection(connectionManager.?);
+			if (source != .multiplayer) {
+				main.server.requestStop();
+				if (!main.server.isStopped()) return;
+				main.server.stop(.stopAndWait);
+				connectionManager.?.deinit();
+				gui.closeWindowFromRef(&gui.windowlist.loading.window);
+				gui.openWindow("main");
+				if (source == .restart) main.audio.setMusic("cubyz:totaldemented/cubyz_remastered");
+			} else {
+				gui.closeWindowFromRef(&window);
+				gui.windowlist.multiplayer_join.restoreConnection(connectionManager.?);
+			}
+			connectionManager = null;
+			main.globalAllocator.free(ip);
+			ip = "";
+			if (result == .failed) {
+				std.log.err("Failed to open world: {s}", .{errorMessage});
+				gui.windowlist.notification.raiseNotification("Encountered error while opening world: {s}", .{errorMessage});
+				errorMessage = "";
+			} else std.log.info("Loading cancelled", .{});
 		},
 	}
 }

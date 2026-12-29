@@ -333,7 +333,6 @@ pub const ChunkManager = struct { // MARK: ChunkManager
 		}
 		simulationChunkHashMap.deinit();
 		server.terrain.deinit();
-		main.assets.unloadAssets();
 		storage.deinit();
 	}
 
@@ -351,9 +350,9 @@ pub const ChunkManager = struct { // MARK: ChunkManager
 		const ch = getOrGenerateChunkAndIncreaseRefCount(pos);
 		switch (source) {
 			.player => |player| {
+				defer ch.decreaseRefCount();
 				const user = server.getUserByIndex(player) orelse return;
 				main.network.protocols.chunk_transmisison.sendChunk(user.conn, ch);
-				ch.decreaseRefCount();
 			},
 			.simulationChunk => |simulationChunk| {
 				simulationChunk.setChunkAndDecreaseRefCount(ch);
@@ -378,6 +377,9 @@ pub const ChunkManager = struct { // MARK: ChunkManager
 		const ch = ServerChunk.initAndIncreaseRefCount(pos);
 		ch.mutex.lock();
 		defer ch.mutex.unlock();
+		// Never persist generated fallback terrain, even if this region is
+		// evicted and a later read succeeds while the chunk is still live.
+		ch.storageUnavailable = region.loadError != null;
 		if (region.getChunk(
 			main.stackAllocator,
 			@as(usize, @intCast(pos.wx -% region.pos.wx))/pos.voxelSize/chunk.chunkSize,
@@ -386,7 +388,8 @@ pub const ChunkManager = struct { // MARK: ChunkManager
 		)) |data| blk: { // Load chunk from file:
 			defer main.stackAllocator.free(data);
 			storage.chunk_compression.loadChunk(&ch.super, .server, data) catch {
-				std.log.err("Storage for chunk {} in region file at {} is corrupted", .{pos, region.pos});
+				ch.storageUnavailable = true;
+				std.log.err("Chunk {} in region {} is corrupted. Saving this chunk is disabled.", .{pos, region.pos});
 				break :blk;
 			};
 			ch.wasStored = true;
@@ -489,6 +492,9 @@ pub const ServerWorld = struct { // MARK: ServerWorld
 			.regionUpdateQueue = .init(main.globalAllocator, 256),
 			.mode = mode,
 		};
+		errdefer main.globalAllocator.free(self.path);
+		errdefer self.chunkUpdateQueue.deinit();
+		errdefer self.regionUpdateQueue.deinit();
 		self.itemDropManager.init(main.globalAllocator, self);
 		errdefer self.itemDropManager.deinit();
 
@@ -516,12 +522,24 @@ pub const ServerWorld = struct { // MARK: ServerWorld
 		self.entityComponentPalette = try loadPalette(arena, path, "entity_component_palette", null);
 		errdefer self.entityComponentPalette.deinit();
 
-		const worldData = try dir.readToZon(arena, "world.zig.zon");
+		const worldData = try dir.readToZonChecked(arena, "world.zig.zon");
 		try self.loadWorldConfig(arena, dir, worldData);
+		errdefer main.globalAllocator.free(self.name);
 		try players.loadPlayerLoginInfo(dir, self.path, worldData.get(usize, "localPlayer") orelse 0);
 
 		try main.assets.loadWorldAssets(arena.print("{s}/saves/{s}/assets/", .{files.cubyzDirStr(), path}), self.blockPalette, self.itemPalette, self.proceduralItemPalette, self.biomePalette, self.entityModelPalette, self.entityComponentPalette);
 		errdefer main.assets.unloadAssets();
+		self.chunkManager = try ChunkManager.init(self, worldData.getChild("generatorSettings"));
+		errdefer self.chunkManager.deinit();
+
+		var permissionDir = try dir.openIterableDir("permission");
+		defer permissionDir.close();
+		errdefer permission.deinit();
+		try permission.loadGroups(permissionDir, self.path);
+		std.debug.assert(main.entity_model.getById("cubyz:missing") != null);
+
+		try loadItemDrops(&self.itemDropManager, dir);
+
 		// Store the block palette now that everything is loaded.
 		try dir.writeZon("palette.zig.zon", self.blockPalette.storeToZon(arena));
 		try dir.writeZon("item_palette.zig.zon", self.itemPalette.storeToZon(arena));
@@ -530,45 +548,69 @@ pub const ServerWorld = struct { // MARK: ServerWorld
 		try dir.writeZon("entity_model_palette.zig.zon", self.entityModelPalette.storeToZon(arena));
 		try dir.writeZon("entity_component_palette.zig.zon", self.entityComponentPalette.storeToZon(arena));
 
-		self.chunkManager = try ChunkManager.init(self, worldData.getChild("generatorSettings"));
-		errdefer self.chunkManager.deinit();
-
-		try permission.loadGroups(try dir.openIterableDir("permission"), self.path);
-		std.debug.assert(main.entity_model.getById("cubyz:missing") != null);
-
 		return self;
+	}
+
+	fn loadItemDrops(manager: *ItemDropManager, dir: files.Dir) !void {
+		const data = dir.read(main.stackAllocator, "itemdrops.bin") catch |err| switch (err) {
+			error.FileNotFound => return,
+			else => return err,
+		};
+		defer main.stackAllocator.free(data);
+		var reader = main.utils.BinaryReader.init(data);
+		try manager.loadFromBytes(&reader);
 	}
 
 	pub fn loadPalette(allocator: NeverFailingAllocator, worldName: []const u8, paletteName: []const u8, firstEntry: ?[]const u8) !*Palette {
 		const path = main.stackAllocator.print("saves/{s}/{s}.zig.zon", .{worldName, paletteName});
 		defer main.stackAllocator.allocator.free(path);
-		const paletteZon = files.cubyzDir().readToZon(allocator, path) catch .null;
-		const palette = try main.assets.Palette.init(main.globalAllocator, paletteZon, firstEntry);
+		const palette = try readPalette(files.cubyzDir(), allocator, path, firstEntry);
 		std.log.info("Loaded {s} with {} entries.", .{paletteName, palette.size()});
 		return palette;
 	}
 
-	pub fn deinit(self: *ServerWorld) void {
-		self.saveWorldConfig() catch |err| {
-			std.log.err("Error while saving world config: {s}", .{@errorName(err)});
+	fn readPalette(dir: files.Dir, allocator: NeverFailingAllocator, path: []const u8, firstEntry: ?[]const u8) !*Palette {
+		// Only a missing file may initialize a new palette.
+		const paletteZon: ZonElement = blk: {
+			const zon = dir.readToZonChecked(allocator, path) catch |err| {
+				if (err == error.FileNotFound) break :blk .null;
+				return err;
+			};
+			if (zon == .null) return error.InvalidPaletteFormat;
+			break :blk zon;
 		};
-		self.saveAllPlayers() catch |err| {
-			std.log.err("Error while saving player data: {s}", .{@errorName(err)});
-		};
-		self.saveItemdrops() catch |err| {
-			std.log.err("Error while saving item data: {s}", .{@errorName(err)});
-		};
+		return main.assets.Palette.init(main.globalAllocator, paletteZon, firstEntry);
+	}
+
+	pub fn deinit(self: *ServerWorld, save: bool) void {
+		if (save) {
+			self.saveWorldConfig() catch |err| {
+				std.log.err("Error while saving world config: {s}", .{@errorName(err)});
+			};
+			self.saveAllPlayers() catch |err| {
+				std.log.err("Error while saving player data: {s}", .{@errorName(err)});
+			};
+			self.saveItemdrops() catch |err| {
+				std.log.err("Error while saving item data: {s}", .{@errorName(err)});
+			};
+		}
 		while (self.chunkUpdateQueue.popFront()) |updateRequest| {
-			updateRequest.ch.save(self);
+			if (save) updateRequest.ch.save(self);
 			updateRequest.ch.decreaseRefCount();
 		}
 		self.chunkUpdateQueue.deinit();
 		while (self.regionUpdateQueue.popFront()) |updateRequest| {
-			updateRequest.region.store();
+			if (save) {
+				updateRequest.region.store() catch |err| {
+					// The last reference will retry once during cache teardown.
+					std.log.err("Failed to flush region {}: {s}", .{updateRequest.region.pos, @errorName(err)});
+				};
+			}
 			updateRequest.region.decreaseRefCount();
 		}
 		self.regionUpdateQueue.deinit();
 		self.chunkManager.deinit();
+		main.assets.unloadAssets();
 		self.itemDropManager.deinit();
 		self.blockPalette.deinit();
 		self.itemPalette.deinit();
@@ -582,11 +624,42 @@ pub const ServerWorld = struct { // MARK: ServerWorld
 		main.globalAllocator.destroy(self);
 	}
 
+	fn migratePlayerFiles(arena: NeverFailingAllocator, dir: files.Dir) !void {
+		var playerDir = try dir.openIterableDir("players");
+		defer playerDir.close();
+		var fileNames: main.List([]const u8) = .empty;
+		var iterator = playerDir.iterate();
+		while (try iterator.next(main.io)) |file| {
+			if (file.kind == .file and std.mem.endsWith(u8, file.name, ".zon")) {
+				fileNames.append(arena, arena.dupe(u8, file.name));
+			}
+		}
+
+		// A legacy player can have a numeric name. Keep any already migrated
+		// slots and fill gaps without replacing another record, even on retry.
+		var next: usize = 0;
+		for (fileNames.items) |oldName| {
+			const stem = oldName[0 .. oldName.len - ".zon".len];
+			const index = std.fmt.parseInt(usize, stem, 10) catch fileNames.items.len;
+			if (index < fileNames.items.len and std.mem.eql(u8, oldName, arena.print("{}.zon", .{index}))) continue;
+
+			while (true) {
+				const newName = arena.print("{}.zon", .{next});
+				next += 1;
+				playerDir.dir.renamePreserve(oldName, playerDir.dir, newName, main.io) catch |err| switch (err) {
+					error.PathAlreadyExists => continue,
+					else => return err,
+				};
+				break;
+			}
+		}
+	}
+
 	pub fn loadWorldConfig(self: *ServerWorld, arena: NeverFailingAllocator, dir: main.files.Dir, worldData: ZonElement) !void { // MARK: loadWorldConfig
 		if ((worldData.get(u32, "version") orelse 0) == 2) { // TODO: #2458
 			std.log.info("Migrating old world with world version 2 to version 3", .{});
 
-			const gamerules = try dir.readToZon(arena, "gamerules.zig.zon");
+			const gamerules = try dir.readToZonChecked(arena, "gamerules.zig.zon");
 			const settings = ZonElement.initObject(arena);
 			settings.put("defaultGamemode", gamerules.getChild("default_gamemode"));
 			settings.put("allowCheats", gamerules.getChild("cheats"));
@@ -597,7 +670,7 @@ pub const ServerWorld = struct { // MARK: ServerWorld
 			});
 			worldData.put("settings", settings);
 
-			const generatorSettings = try dir.readToZon(arena, "generatorSettings.zig.zon");
+			const generatorSettings = try dir.readToZonChecked(arena, "generatorSettings.zig.zon");
 			worldData.put("generatorSettings", generatorSettings);
 
 			worldData.put("version", 3);
@@ -623,22 +696,7 @@ pub const ServerWorld = struct { // MARK: ServerWorld
 
 		if ((worldData.get(u32, "version") orelse 0) == 4) { // TODO: #2458
 			std.log.info("Migrating old world with world version 4 to version 5", .{});
-			// Player file names are now numerical instead of based on the name.
-			var fileNames: main.List([]const u8) = .empty;
-			var playerDir = try dir.openIterableDir("players");
-			defer playerDir.close();
-			var iterator = playerDir.iterate();
-			while (try iterator.next(main.io)) |file| {
-				if (file.kind == .file and std.mem.endsWith(u8, file.name, ".zon")) {
-					fileNames.append(arena, arena.dupe(u8, file.name));
-				}
-			}
-
-			for (fileNames.items, 0..) |oldName, i| {
-				const newName = arena.print("{}.zon", .{i});
-				try playerDir.dir.rename(oldName, playerDir.dir, newName, main.io);
-			}
-
+			try migratePlayerFiles(arena, dir);
 			worldData.put("version", 5);
 			try dir.writeZon("world.zig.zon", worldData);
 		}
@@ -660,8 +718,9 @@ pub const ServerWorld = struct { // MARK: ServerWorld
 	pub fn saveWorldConfig(self: *ServerWorld) !void {
 		const path = main.stackAllocator.print("saves/{s}/world.zig.zon", .{self.path});
 		defer main.stackAllocator.free(path);
-		const worldData = try files.cubyzDir().readToZon(main.stackAllocator, path);
+		const worldData = try files.cubyzDir().readToZonChecked(main.stackAllocator, path);
 		defer worldData.deinit(main.stackAllocator);
+		if (worldData.get(u32, "version") != worldDataVersion) return error.InvalidWorld;
 		worldData.put("version", worldDataVersion);
 		worldData.put("doGameTimeCycle", self.doGameTimeCycle);
 		worldData.put("gameTime", self.gameTime);
@@ -804,6 +863,13 @@ pub const ServerWorld = struct { // MARK: ServerWorld
 			RegenerateLODTask.schedule(pos, !hasSurfaceMaps);
 		}
 
+		// A failed disk write must not spin the regeneration loop or abandon
+		// running jobs. Retain the dirty references for normal tick retries.
+		var failedRegions: main.List(*storage.RegionFile) = .empty;
+		defer {
+			for (failedRegions.items) |region| self.queueRegionFileUpdateAndDecreaseRefCount(region);
+			failedRegions.deinit(main.stackAllocator);
+		}
 		self.mutex.lock();
 		defer self.mutex.unlock();
 		while (true) {
@@ -817,7 +883,12 @@ pub const ServerWorld = struct { // MARK: ServerWorld
 			while (self.regionUpdateQueue.popFront()) |updateRequest| {
 				self.mutex.unlock();
 				defer self.mutex.lock();
-				updateRequest.region.store();
+				updateRequest.region.store() catch |err| {
+					std.log.err("Failed to save regenerated region {}: {s}", .{updateRequest.region.pos, @errorName(err)});
+					failedRegions.append(main.stackAllocator, updateRequest.region);
+					main.heap.garbage_collection.syncPoint();
+					continue;
+				};
 				updateRequest.region.decreaseRefCount();
 				main.heap.garbage_collection.syncPoint();
 			}
@@ -827,6 +898,7 @@ pub const ServerWorld = struct { // MARK: ServerWorld
 			self.mutex.lock();
 			if (main.threadPool.queueSize() == 0 and self.chunkUpdateQueue.peekFront() == null and self.regionUpdateQueue.peekFront() == null) break;
 		}
+		if (failedRegions.items.len != 0) return error.RegionWriteFailed;
 		std.log.info("Finished LOD update.", .{});
 
 		self.biomeChecksum = newBiomeCheckSum;
@@ -904,38 +976,19 @@ pub const ServerWorld = struct { // MARK: ServerWorld
 			}
 		}
 		try self.saveWorldConfig();
-		loadItemDrops: {
-			const itemsPath = main.stackAllocator.print("saves/{s}/itemdrops.bin", .{self.path});
-			defer main.stackAllocator.free(itemsPath);
-			const itemDropData: []const u8 = files.cubyzDir().read(main.stackAllocator, itemsPath) catch |err| {
-				if (err != error.FileNotFound) {
-					std.log.err("Got error while loading {s}: {s}", .{itemsPath, @errorName(err)});
-				}
-				break :loadItemDrops;
-			};
-			defer main.stackAllocator.free(itemDropData);
-			var reader = main.utils.BinaryReader.init(itemDropData);
-			self.itemDropManager.loadFromBytes(&reader) catch |err| {
-				std.log.err("Failed to load item drop data: {s}", .{@errorName(err)});
-				std.log.debug("Data: {any}", .{itemDropData});
-			};
-		}
 	}
 
 	pub fn loadPlayer(self: *ServerWorld, user: *User) !void {
 		const path = main.stackAllocator.print("saves/{s}/players/{}.zon", .{self.path, user.playerIndex});
 		defer main.stackAllocator.free(path);
 
-		const playerData = files.cubyzDir().readToZon(main.stackAllocator, path) catch .null;
+		const playerData = players.readPlayerRecord(files.cubyzDir(), path) catch |err| switch (err) {
+			error.FileNotFound => .null,
+			else => return err,
+		};
 		defer playerData.deinit(main.stackAllocator);
-		if (user.newKeyString) |userKey| {
-			const oldPublicKey = playerData.get([]const u8, "publicKey");
-			if (oldPublicKey == null or !std.mem.eql(u8, oldPublicKey.?, userKey)) {
-				players.rebindKey(oldPublicKey, playerData.get([]const u8, "name"), userKey, user.playerIndex);
-			}
-		}
 		const player = user.player();
-		const loadingError = player.loadFrom(user.id, playerData.getChild("entity"), .server, @floatFromInt(self.spawn));
+		try player.loadFrom(user.id, playerData.getChild("entity"), .server, @floatFromInt(self.spawn));
 
 		// override the name for players.
 		if (player.name) |name| {
@@ -943,31 +996,28 @@ pub const ServerWorld = struct { // MARK: ServerWorld
 		}
 		player.name = main.globalAllocator.dupe(u8, user.name);
 
-		user.inventory = loadPlayerInventory(main.game.player.inventorySize, playerData.get([]const u8, "playerInventory") orelse "", .{.playerInventory = user.id}, path);
-		user.handInventory = loadPlayerInventory(1, playerData.get([]const u8, "hand") orelse "", .{.hand = user.id}, path);
+		// Disconnect saves only players with published inventories. Commit both
+		// together so a failure in the second one cannot overwrite the record.
+		const inventory = try loadPlayerInventory(main.game.player.inventorySize, playerData.get([]const u8, "playerInventory"), .{.playerInventory = user.id});
+		errdefer main.items.Inventory.server.destroyExternallyManagedInventory(inventory);
+		const hand = try loadPlayerInventory(1, playerData.get([]const u8, "hand"), .{.hand = user.id});
+		errdefer main.items.Inventory.server.destroyExternallyManagedInventory(hand);
 
+		if (user.newKeyString) |userKey| {
+			const oldPublicKey = playerData.get([]const u8, "publicKey");
+			if (oldPublicKey == null or !std.mem.eql(u8, oldPublicKey.?, userKey)) {
+				try players.rebindKey(oldPublicKey, playerData.get([]const u8, "name"), userKey, user.playerIndex);
+			}
+		}
+		user.inventory = inventory;
+		user.handInventory = hand;
 		user.spawnPos = playerData.get(Vec3d, "playerSpawnPos");
-
-		return loadingError;
 	}
 
-	fn loadPlayerInventory(size: usize, base64EncodedData: []const u8, source: main.items.Inventory.Source, playerDataFilePath: []const u8) main.items.Inventory.InventoryId {
-		const decodedSize = std.base64.url_safe.Decoder.calcSizeForSlice(base64EncodedData) catch |err| blk: {
-			std.log.err("Encountered incorrectly encoded inventory data ({s}) while loading data from file '{s}': '{s}'", .{@errorName(err), playerDataFilePath, base64EncodedData});
-			break :blk 0;
-		};
-
-		const bytes: []u8 = main.stackAllocator.alloc(u8, decodedSize);
-		defer main.stackAllocator.free(bytes);
-
-		var readerInput: []const u8 = bytes;
-
-		std.base64.url_safe.Decoder.decode(bytes, base64EncodedData) catch |err| {
-			std.log.err("Encountered incorrectly encoded inventory data ({s}) while loading data from file '{s}': '{s}'", .{@errorName(err), playerDataFilePath, base64EncodedData});
-			readerInput = "";
-		};
-		var reader: main.utils.BinaryReader = .init(readerInput);
-		return main.items.Inventory.server.createExternallyManagedInventory(size, source, &reader, .{});
+	fn loadPlayerInventory(size: usize, encoded: ?[]const u8, source: main.items.Inventory.Source) !main.items.Inventory.InventoryId {
+		const bytes = if (encoded) |data| try utils.fromBase64(main.stackAllocator, data) else null;
+		defer if (bytes) |data| main.stackAllocator.free(data);
+		return main.items.Inventory.server.createPlayerInventory(size, source, bytes);
 	}
 
 	fn savePlayerInventory(allocator: NeverFailingAllocator, inv: main.items.Inventory) []const u8 {
@@ -984,13 +1034,11 @@ pub const ServerWorld = struct { // MARK: ServerWorld
 		const path = main.stackAllocator.print("saves/{s}/players/{}.zon", .{self.path, user.playerIndex});
 		defer main.stackAllocator.free(path);
 
-		var playerZon: ZonElement = files.cubyzDir().readToZon(main.stackAllocator, path) catch .null;
+		const playerZon = players.readPlayerRecord(files.cubyzDir(), path) catch |err| switch (err) {
+			error.FileNotFound => ZonElement.initObject(main.stackAllocator),
+			else => return err,
+		};
 		defer playerZon.deinit(main.stackAllocator);
-
-		if (playerZon != .object) {
-			playerZon.deinit(main.stackAllocator);
-			playerZon = ZonElement.initObject(main.stackAllocator);
-		}
 
 		playerZon.put("name", user.name);
 		if (user.newKeyString) |key| {
@@ -1147,7 +1195,12 @@ pub const ServerWorld = struct { // MARK: ServerWorld
 		while (self.regionUpdateQueue.popFront()) |updateRequest| {
 			self.mutex.unlock();
 			defer self.mutex.lock();
-			updateRequest.region.store();
+			updateRequest.region.store() catch |err| {
+				std.log.err("Failed to save region {}: {s}. Retrying on a later tick.", .{updateRequest.region.pos, @errorName(err)});
+				// Keep the queue's reference while dirty. Don't spin on a full disk.
+				self.queueRegionFileUpdateAndDecreaseRefCount(updateRequest.region);
+				break;
+			};
 			updateRequest.region.decreaseRefCount();
 			if (updateRequest.milliTimeStamp -% insertionTime.toMilliseconds() >= 0) break;
 		}
@@ -1330,3 +1383,52 @@ pub const ServerWorld = struct { // MARK: ServerWorld
 		self.mutex.unlock();
 	}
 };
+
+test "only a missing palette may use defaults" {
+	var tmp = std.testing.tmpDir(.{});
+	defer tmp.cleanup();
+	const dir = files.Dir.init(tmp.dir);
+	const arena = main.stackAllocator.createArena();
+	defer main.stackAllocator.destroyArena(arena);
+	const path = "palette.zig.zon";
+	const palette = try ServerWorld.readPalette(dir, arena, path, "cubyz:air");
+	defer palette.deinit();
+	try std.testing.expectEqual(@as(usize, 1), palette.size());
+
+	try dir.write(path, "null");
+	try std.testing.expectError(error.InvalidPaletteFormat, ServerWorld.readPalette(dir, arena, path, "cubyz:air"));
+	try dir.write(path, ".{\"cubyz:stone\"}");
+	try std.testing.expectError(error.FirstItemMismatch, ServerWorld.readPalette(dir, arena, path, "cubyz:air"));
+}
+
+test "item drop loading distinguishes missing, unsupported and empty saves" {
+	var tmp = std.testing.tmpDir(.{});
+	defer tmp.cleanup();
+	const dir = files.Dir.init(tmp.dir);
+	var manager: ItemDropManager = undefined;
+	manager.init(main.globalAllocator, null);
+	defer manager.deinit();
+
+	try ServerWorld.loadItemDrops(&manager, dir);
+	try dir.write("itemdrops.bin", "\xff");
+	try std.testing.expectError(error.UnsupportedVersion, ServerWorld.loadItemDrops(&manager, dir));
+	try dir.write("itemdrops.bin", "\x00");
+	try ServerWorld.loadItemDrops(&manager, dir);
+}
+
+test "version 4 migration preserves numeric player files and can resume" {
+	var tmp = std.testing.tmpDir(.{});
+	defer tmp.cleanup();
+	const dir = files.Dir.init(tmp.dir);
+	const arena = main.stackAllocator.createArena();
+	defer main.stackAllocator.destroyArena(arena);
+	try dir.makePath("players");
+	try dir.write("players/Alice.zon", "Alice");
+	try dir.write("players/0.zon", "original");
+	try dir.write("players/2.zon", "previously migrated");
+	try ServerWorld.migratePlayerFiles(arena, dir);
+	try ServerWorld.migratePlayerFiles(arena, dir);
+	try std.testing.expectEqualStrings("original", try dir.read(arena, "players/0.zon"));
+	try std.testing.expectEqualStrings("Alice", try dir.read(arena, "players/1.zon"));
+	try std.testing.expectEqualStrings("previously migrated", try dir.read(arena, "players/2.zon"));
+}

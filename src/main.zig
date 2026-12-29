@@ -89,6 +89,8 @@ pub const std_options: std.Options = .{ // MARK: std_options
 
 // MARK: Callbacks
 fn escape(mods: window.Key.Modifiers) void {
+	if (game.isLoading()) return gui.windowlist.loading.cancel();
+	if (gui.isWindowOpen("connecting")) return gui.windowlist.connecting.cancel();
 	if (gui.selectedTextInput != null) gui.setSelectedTextInput(null);
 	inventory(mods);
 }
@@ -428,109 +430,112 @@ pub fn main(args: std.process.Init.Minimal) void { // MARK: main()
 }
 
 pub fn clientMain() void { // MARK: clientMain()
+	window.startEvents();
+	if (c.glfwWindowShouldClose(window.window) != 0) return;
 	if (settings.playerName.len == 0) {
 		gui.openWindow("change_name");
 	} else if (settings.launch_config.autoEnterWorld.len == 0) {
 		gui.openWindow("main");
 	} else {
-		// Speed up the dev process by entering the world directly.
 		gui.windowlist.save_selection.mode = .singleplayer;
-		gui.windowlist.save_selection.openWorld(settings.launch_config.autoEnterWorld) catch {
-			std.log.err("Failed to open world, continuing through main menu instead.", .{});
+		gui.windowlist.save_selection.openWorld(settings.launch_config.autoEnterWorld) catch |err| {
+			std.log.err("Failed to open world: {s}", .{@errorName(err)});
 			gui.openWindow("main");
 		};
 	}
 
-	window.glfw_callbacks.framebufferSize(undefined, window.width, window.height);
 	var lastBeginRendering = timestamp();
 
 	audio.setMusic("cubyz:totaldemented/cubyz_remastered");
 
-	while (c.glfwWindowShouldClose(window.window) == 0) {
+	var leavingWorld = false;
+	while (true) {
 		heap.garbage_collection.syncPoint();
-		const isHidden = c.glfwGetWindowAttrib(window.window, c.GLFW_ICONIFIED) == c.GLFW_TRUE;
-		var currentFrame: *graphics.vulkan.Frame = undefined;
-		if (!isHidden) {
-			if (settings.launch_config.vulkanTestingMode) {
-				currentFrame = graphics.vulkan.beginRender();
-			} else {
-				c.glfwSwapBuffers(window.window);
-				// Clear may also wait on vsync, so it's done before handling events:
-				gui.windowlist.gpu_performance_measuring.startQuery(.screenbuffer_clear, undefined);
-				c.glDepthFunc(c.GL_LESS);
-				c.glDepthMask(c.GL_TRUE);
-				c.glDisable(c.GL_SCISSOR_TEST);
-				c.glClearColor(0.5, 1, 1, 1);
-				c.glClear(c.GL_DEPTH_BUFFER_BIT | c.GL_STENCIL_BUFFER_BIT | c.GL_COLOR_BUFFER_BIT);
-				gui.windowlist.gpu_performance_measuring.stopQuery(undefined);
-			}
-		} else {
-			io.sleep(.fromMilliseconds(16), .awake) catch {};
-		}
-
 		const endRendering = timestamp();
 		const frameTime = @as(f64, @floatFromInt(endRendering.nanoseconds -% lastBeginRendering.nanoseconds))/1.0e9;
 		lastFrameTime.store(frameTime, .monotonic);
 
-		if (settings.fpsCap) |fpsCap| {
-			const minFrameTime = @divFloor(1000*1000*1000, fpsCap);
-			const sleep = @min(minFrameTime, @max(0, minFrameTime - (endRendering.nanoseconds -% lastBeginRendering.nanoseconds)));
-			if (builtin.target.os.tag == .windows and minFrameTime < 20_000_000) { // Windows can oversleep a lot, so we waste power instead
-				const targetTime = timestamp().addDuration(.fromNanoseconds(sleep));
-				while (timestamp().durationTo(targetTime).nanoseconds > 0) {}
-			} else {
-				io.sleep(.fromNanoseconds(sleep), .awake) catch {};
-			}
-		}
+		if (settings.fpsCap) |fpsCap| window.waitForFrame(lastBeginRendering, fpsCap);
 		const begin = timestamp();
 		const deltaTime = @as(f64, @floatFromInt(begin.nanoseconds -% lastBeginRendering.nanoseconds))/1.0e9;
 		lastDeltaTime.store(deltaTime, .monotonic);
 		lastBeginRendering = begin;
 
 		window.handleEvents(deltaTime);
+		const quitting = c.glfwWindowShouldClose(window.window) != 0;
+		// A cancelled handshake can have reached the server's final reply.
+		if (game.world == null) shouldExitToMenu.store(false, .monotonic);
+		if (quitting and gui.windowlist.connecting.isPending()) gui.windowlist.connecting.cancel();
+		gui.windowlist.connecting.poll();
+		if (quitting and game.world == null and !gui.windowlist.connecting.isPending()) break;
 
-		if (shouldExitToMenu.load(.monotonic)) {
-			shouldExitToMenu.store(false, .monotonic);
+		if ((quitting or shouldExitToMenu.load(.monotonic)) and game.world != null and !leavingWorld) {
+			std.log.info("Closing world", .{});
+			leavingWorld = true;
 			window.setMouseGrabbed(false);
-			if (game.world) |world| {
-				world.deinit();
+			gui.closeAll();
+			game.world.?.loading = true;
+			gui.windowlist.loading.show(.saving);
+			server.requestStop();
+		}
+		if (leavingWorld) {
+			if (server.isStopped()) {
+				game.world.?.deinit();
 				game.world = null;
+				leavingWorld = false;
+				// Closing the connection can request the same transition.
+				shouldExitToMenu.store(false, .monotonic);
+				if (quitting) break;
+				gui.openWindow("main");
+				audio.setMusic("cubyz:totaldemented/cubyz_remastered");
 			}
-			gui.openWindow("main");
-			audio.setMusic("cubyz:totaldemented/cubyz_remastered");
+		} else {
+			file_monitor.handleEvents();
+			if (game.world != null) game.update(deltaTime);
 		}
 
-		file_monitor.handleEvents();
-
-		if (game.world != null) { // Update the game
-			game.update(deltaTime);
-		}
-
-		if (!isHidden) {
-			if (game.world != null) {
-				renderer.updateFov(settings.fov);
-				renderer.render(currentFrame, game.player.getEyePosBlocking(), deltaTime);
+		// A resize callback can change the drawable size while polling events.
+		// Acquire after processing it, and keep updating even when no frame is available.
+		const isHidden = window.width == 0 or window.height == 0 or c.glfwGetWindowAttrib(window.window, c.GLFW_ICONIFIED) == c.GLFW_TRUE;
+		const pendingFrame = if (isHidden) null else graphics.vulkan.beginRender();
+		if (pendingFrame) |currentFrame| {
+			if (leavingWorld or gui.windowlist.connecting.isOpeningWorld()) {
+				gui.GuiWindow.drawBackground(currentFrame, window.getWindowSize());
+			} else if (game.world) |world| {
+				const eye = game.player.getEyePosBlocking();
+				if (world.loading) {
+					gui.windowlist.loading.progress = renderer.prepareSpawn(world, eye);
+					if (gui.windowlist.loading.progress == 1) {
+						world.loading = false;
+						gui.openHud();
+						window.setMouseGrabbed(true);
+						std.log.info("Spawn terrain and lighting ready", .{});
+					}
+				}
+				if (world.loading) {
+					gui.GuiWindow.drawBackground(currentFrame, window.getWindowSize());
+				} else {
+					renderer.updateFov(settings.fov);
+					renderer.render(currentFrame, eye, deltaTime);
+				}
 			} else {
 				renderer.updateFov(70.0);
 				renderer.menu_background.render(currentFrame, deltaTime);
 			}
 			// Render the GUI
-			gui.windowlist.gpu_performance_measuring.startQuery(.gui, if (settings.launch_config.vulkanTestingMode) currentFrame.guiCommands else undefined);
+			gui.windowlist.gpu_performance_measuring.startQuery(.gui, currentFrame.guiCommands);
 			gui.updateAndRenderGui(currentFrame);
-			gui.windowlist.gpu_performance_measuring.stopQuery(if (settings.launch_config.vulkanTestingMode) currentFrame.guiCommands else undefined);
+			gui.windowlist.gpu_performance_measuring.stopQuery(currentFrame.guiCommands);
 
-			if (settings.launch_config.vulkanTestingMode) {
-				graphics.vulkan.endRender();
-			}
+			graphics.vulkan.endRender();
+		} else {
+			// Acquisition may have already waited longer than the retry interval.
+			const remaining = timestamp().durationTo(begin.addDuration(.fromMilliseconds(16)));
+			if (remaining.nanoseconds > 0) io.sleep(remaining, .awake) catch {};
 		}
 	}
 
 	graphics.vulkan.waitForDeviceToFinish();
-
-	if (game.world) |world| {
-		world.deinit();
-		game.world = null;
-	}
 }
 
 /// std.testing.refAllDeclsRecursive, but ignores C imports (by name)

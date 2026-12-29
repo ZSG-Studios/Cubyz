@@ -75,7 +75,6 @@ fn linkLibraries(b: *std.Build, exe: *std.Build.Step.Compile, useLocalDeps: bool
 		exe.root_module.linkSystemLibrary("crypt32", .{});
 		exe.root_module.linkSystemLibrary("gdi32", .{});
 		exe.root_module.linkSystemLibrary("ole32", .{});
-		exe.root_module.linkSystemLibrary("opengl32", .{});
 		exe.root_module.linkSystemLibrary("ws2_32", .{});
 	} else if (t.os.tag == .macos) {
 		exe.root_module.linkFramework("Cocoa", .{});
@@ -99,6 +98,7 @@ pub fn addModFeatureModule(b: *std.Build, modFinderStep: *std.Build.Step.Run, ex
 			.root_module = module,
 			.test_runner = exe.test_runner,
 		});
+		exe_tests.step.dependOn(&modFinderStep.step);
 		const run_exe_tests = b.addRunArtifact(exe_tests);
 		exe.step.dependOn(&run_exe_tests.step);
 	}
@@ -107,7 +107,7 @@ pub fn addModFeatureModule(b: *std.Build, modFinderStep: *std.Build.Step.Run, ex
 	exe.root_module.addImport(name, module);
 }
 
-fn addModFeatures(b: *std.Build, exe: *std.Build.Step.Compile) !void {
+fn addModFinder(b: *std.Build) *std.Build.Step.Run {
 	const modFinder = b.addExecutable(.{
 		.name = "mod_finder",
 		.root_module = b.createModule(.{
@@ -118,8 +118,7 @@ fn addModFeatures(b: *std.Build, exe: *std.Build.Step.Compile) !void {
 	const modFinderStep = b.addRunArtifact(modFinder);
 	modFinderStep.addDirectoryArg(b.path("mods"));
 	modFinderStep.addDirectoryArg(b.path("mods"));
-
-	try addModFeatureModule(b, modFinderStep, exe, b.path("mods"), "rotations");
+	return modFinderStep;
 }
 
 fn createLaunchConfig(b: *std.Build) !void {
@@ -128,7 +127,6 @@ fn createLaunchConfig(b: *std.Build) !void {
 	std.Io.Dir.cwd().access(io.io(), "launchConfig.zon", .{}) catch {
 		const launchConfig =
 			\\.{
-			\\    .legacyOpenGLMode = false, // If Vulkan doesn't work, you can use this as a fallback. This fallback will be removed in 0.6.0, so please report any issues you find so we can fix them.
 			\\    .cubyzDir = "",
 			\\    .autoEnterWorld = "",
 			\\    .headlessServer = false,
@@ -174,14 +172,21 @@ pub fn build(b: *std.Build) !void {
 
 	const useLocalDeps = b.option(bool, "local", "Use local cubyz_deps") orelse false;
 
-	const largeAssets = b.dependency("cubyz_large_assets", .{});
+	// A local font-only installation can build without the optional soundtrack.
+	const localFonts = "zig-pkg/local-assets/fonts";
+	const fontOnly = if (std.Io.Dir.cwd().access(b.graph.io, localFonts ++ "/unscii-16-full.ttf", .{})) |_| true else |_| false;
+	options.addOption(bool, "fontOnly", fontOnly);
+	const fonts = if (fontOnly) b.path(localFonts) else blk: {
+		const largeAssets = b.lazyDependency("cubyz_large_assets", .{}) orelse return;
+		b.installDirectory(.{
+			.source_dir = largeAssets.path("music"),
+			.install_subdir = "assets/cubyz/music/",
+			.install_dir = .{.custom = ".."},
+		});
+		break :blk largeAssets.path("fonts");
+	};
 	b.installDirectory(.{
-		.source_dir = largeAssets.path("music"),
-		.install_subdir = "assets/cubyz/music/",
-		.install_dir = .{.custom = ".."},
-	});
-	b.installDirectory(.{
-		.source_dir = largeAssets.path("fonts"),
+		.source_dir = fonts,
 		.install_subdir = "assets/cubyz/fonts/",
 		.install_dir = .{.custom = ".."},
 	});
@@ -202,7 +207,8 @@ pub fn build(b: *std.Build) !void {
 	});
 	exe.root_module.addOptions("build_options", options);
 	exe.root_module.addImport("main", mainModule);
-	try addModFeatures(b, exe);
+	const modFinderStep = addModFinder(b);
+	try addModFeatureModule(b, modFinderStep, exe, b.path("mods"), "rotations");
 
 	if (isRelease and target.result.os.tag == .windows) {
 		exe.subsystem = .windows;
@@ -262,7 +268,7 @@ pub fn build(b: *std.Build) !void {
 	linkLibraries(b, exe_tests, useLocalDeps);
 	exe_tests.root_module.addOptions("build_options", options);
 	exe_tests.root_module.addImport("main", mainModule);
-	try addModFeatures(b, exe_tests);
+	try addModFeatureModule(b, modFinderStep, exe_tests, b.path("mods"), "rotations");
 	const run_exe_tests = b.addRunArtifact(exe_tests);
 
 	const test_step = b.step("test", "Run unit tests");
@@ -272,6 +278,7 @@ pub fn build(b: *std.Build) !void {
 		.name = "cubyz",
 		.root_module = mainModule,
 	});
+	exe_check.step.dependOn(&modFinderStep.step);
 
 	const check = b.step("check", "Check if Cubyz compiles");
 	check.dependOn(&exe_check.step);

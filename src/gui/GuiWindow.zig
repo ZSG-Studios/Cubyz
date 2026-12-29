@@ -73,7 +73,7 @@ onOpenFn: *const fn () void = &defaultFunction,
 
 onCloseFn: *const fn () void = &defaultFunction,
 
-var grabbedWindow: *const GuiWindow = undefined;
+var grabbedWindow: ?*const GuiWindow = null;
 var windowMoving: bool = false;
 var grabPosition: ?Vec2f = null;
 var selfPositionWhenGrabbed: Vec2f = undefined;
@@ -84,13 +84,6 @@ var closeTexture: Texture = undefined;
 var zoomInTexture: Texture = undefined;
 var zoomOutTexture: Texture = undefined;
 var pipeline: graphics.Pipeline = undefined;
-var windowUniforms: struct {
-	screen: c_int,
-	start: c_int,
-	size: c_int,
-	color: c_int,
-	scale: c_int,
-} = undefined;
 pub const WindowUniforms = extern struct {
 	start: [2]f32 align(8),
 	size: [2]f32 align(8),
@@ -99,14 +92,6 @@ pub const WindowUniforms = extern struct {
 	scale: f32,
 };
 pub var borderPipeline: graphics.Pipeline = undefined;
-pub var borderUniforms: struct {
-	screen: c_int,
-	start: c_int,
-	size: c_int,
-	color: c_int,
-	scale: c_int,
-	effectLength: c_int,
-} = undefined;
 pub const BorderUniforms = extern struct {
 	start: [2]f32 align(8),
 	size: [2]f32 align(8),
@@ -121,7 +106,6 @@ pub fn globalInit() void {
 		"assets/cubyz/shaders/ui/button.vert",
 		"assets/cubyz/shaders/ui/button.frag",
 		"",
-		&windowUniforms,
 		graphics.draw.SimpleVertex2D,
 		.{
 			.bindings = &.{.sampler(0, .{.fragment = true})},
@@ -136,7 +120,6 @@ pub fn globalInit() void {
 		"assets/cubyz/shaders/ui/window_border.vert",
 		"assets/cubyz/shaders/ui/window_border.frag",
 		"",
-		&borderUniforms,
 		graphics.draw.SimpleVertex2D,
 		.{
 			.rasterState = .{.cullMode = .none},
@@ -201,6 +184,12 @@ pub fn getButtonPositions(self: *const GuiWindow) [3]f32 {
 	return .{closePos, zoomOutPos, zoomInPos};
 }
 
+pub fn cancelDrag() void {
+	grabPosition = null;
+	grabbedWindow = null;
+	windowMoving = false;
+}
+
 pub fn mainButtonReleased(self: *GuiWindow, mousePosition: Vec2f) void {
 	if (grabPosition != null and grabbedWindow == self and (self.showTitleBar or gui.reorderWindows)) {
 		const btnPos = self.getButtonPositions();
@@ -238,8 +227,7 @@ pub fn mainButtonReleased(self: *GuiWindow, mousePosition: Vec2f) void {
 			}
 		}
 	}
-	grabPosition = null;
-	grabbedWindow = undefined;
+	cancelDrag();
 	if (self.titleBar) |titleBar| {
 		titleBar.mainButtonReleased((mousePosition - self.pos)/@as(Vec2f, @splat(self.scale)));
 	}
@@ -539,39 +527,31 @@ pub fn drawIcons(self: *const GuiWindow, currentFrame: *graphics.vulkan.Frame) v
 	if (self.titleBar) |titleBar| titleBar.render(currentFrame, .{0, 0});
 }
 
+pub fn drawBackground(currentFrame: *graphics.vulkan.Frame, dimension: Vec2f) void {
+	currentFrame.guiCommands.bindPipeline(currentFrame, pipeline, graphics.draw.getScissor());
+	currentFrame.guiCommands.bindDescriptors(pipeline, &.{
+		.{.image = .{.binding = 0, .image = backgroundTexture.vulkanImage}},
+	});
+	draw.customShadedRect(currentFrame, @as(WindowUniforms, undefined), pipeline, .{0, 0}, dimension);
+}
+
 pub fn render(self: *const GuiWindow, currentFrame: *graphics.vulkan.Frame, mousePosition: Vec2f) void {
 	if (self.hideIfMouseIsGrabbed and main.window.grabbed) return;
 	const oldTranslation = draw.setTranslation(self.pos);
 	const oldScale = draw.setScale(self.scale);
 	if (self.hasBackground) {
-		if (main.settings.launch_config.vulkanTestingMode) {
-			currentFrame.guiCommands.bindPipeline(currentFrame, pipeline, graphics.draw.getScissor());
-			currentFrame.guiCommands.bindDescriptors(pipeline, &.{
-				.{.image = .{.binding = 0, .image = backgroundTexture.vulkanImage}},
-			});
-			draw.customShadedRect(currentFrame, @as(WindowUniforms, undefined), pipeline, .{0, 0}, self.size/@as(Vec2f, @splat(self.scale)));
-		} else {
-			pipeline.bind(draw.getScissor());
-			backgroundTexture.bindTo(0);
-			draw.customShadedRectOpenGl(windowUniforms, .{0, 0}, self.size/@as(Vec2f, @splat(self.scale)));
-		}
+		drawBackground(currentFrame, self.size/@as(Vec2f, @splat(self.scale)));
 	}
 	self.renderFn(currentFrame);
 	if (self.rootComponent) |*component| {
 		component.render(currentFrame, (mousePosition - self.pos)/@as(Vec2f, @splat(self.scale)));
 	}
 	if (self.showTitleBar or gui.reorderWindows) {
-		if (main.settings.launch_config.vulkanTestingMode) {
-			currentFrame.guiCommands.bindPipeline(currentFrame, pipeline, graphics.draw.getScissor());
-			currentFrame.guiCommands.bindDescriptors(pipeline, &.{
-				.{.image = .{.binding = 0, .image = titleTexture.vulkanImage}},
-			});
-			draw.customShadedRect(currentFrame, @as(WindowUniforms, undefined), pipeline, .{0, 0}, .{self.size[0]/self.scale, titleBarHeight});
-		} else {
-			pipeline.bind(draw.getScissor());
-			titleTexture.bindTo(0);
-			draw.customShadedRectOpenGl(windowUniforms, .{0, 0}, .{self.size[0]/self.scale, titleBarHeight});
-		}
+		currentFrame.guiCommands.bindPipeline(currentFrame, pipeline, graphics.draw.getScissor());
+		currentFrame.guiCommands.bindDescriptors(pipeline, &.{
+			.{.image = .{.binding = 0, .image = titleTexture.vulkanImage}},
+		});
+		draw.customShadedRect(currentFrame, @as(WindowUniforms, undefined), pipeline, .{0, 0}, .{self.size[0]/self.scale, titleBarHeight});
 		self.drawIcons(currentFrame);
 	}
 	if (self.hasBackground or (!main.window.grabbed and gui.reorderWindows)) {

@@ -1,5 +1,3 @@
-const std = @import("std");
-
 const main = @import("main");
 const graphics = main.graphics;
 const draw = graphics.draw;
@@ -32,10 +30,6 @@ pub fn deinit(self: *const Icon) void {
 
 pub fn toComponent(self: *Icon) GuiComponent {
 	return .{.icon = self};
-}
-
-pub fn updateTexture(self: *Icon, newTexture: Texture) !void {
-	self.texture = newTexture;
 }
 
 pub fn render(self: *Icon, currentFrame: *graphics.vulkan.Frame, _: Vec2f) void {

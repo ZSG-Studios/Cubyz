@@ -20,15 +20,6 @@ struct Fog {
 	float fogHigher;
 };
 
-#ifdef OPEN_GL
-
-layout(location = 0) uniform vec3 ambientLight;
-
-#ifdef ENTITY
-layout(location = 14) uniform mat4 modelMatrix;
-#endif
-
-#else
 layout(push_constant, std430) uniform _ {
 	vec3 ambientLight;
 	float contrast;
@@ -38,30 +29,17 @@ layout(push_constant, std430) uniform _ {
 	float zNear;
 	float zFar;
 };
-#endif
 
 struct FaceData {
-	int encodedPositionAndLightIndex;
-	int textureAndQuad;
+	uint encodedPositionAndLightIndex;
+	uint textureAndQuad;
 };
 layout(std430, binding = 3) buffer _faceData
 {
 	FaceData faceData[];
 };
 
-struct QuadInfo {
-	vec3 normal;
-	float corners[4][3];
-	vec2 cornerUV[4];
-	uint textureSlot;
-	int opaqueInLod;
-	int _pad2[2]; // This padding exists to sidestep MoltenVK bug. Issue #3826
-};
-
-layout(std430, binding = 4) buffer _quads
-{
-	QuadInfo quads[];
-};
+#include "quad_info.glsl"
 
 layout(std430, binding = 10) buffer _lightData
 {
@@ -77,8 +55,8 @@ void main() {
 	int vertexID = gl_VertexIndex & 3;
 	int chunkID = gl_BaseInstance;
 	int voxelSize = chunks[chunkID].voxelSize;
-	int encodedPositionAndLightIndex = faceData[faceID].encodedPositionAndLightIndex;
-	int textureAndQuad = faceData[faceID].textureAndQuad;
+	uint encodedPositionAndLightIndex = faceData[faceID].encodedPositionAndLightIndex;
+	uint textureAndQuad = faceData[faceID].textureAndQuad;
 	uint lightIndex = chunks[chunkID].lightStart + 4*(encodedPositionAndLightIndex >> 16);
 	uint fullLight = lightData[lightIndex + vertexID];
 	vec3 sunLight = vec3(
@@ -92,10 +70,10 @@ void main() {
 		fullLight >> 0 & 31u
 	);
 	light = min(sqrt(square(sunLight*ambientLight) + square(blockLight)), vec3(31))/31;
-	isBackFace = encodedPositionAndLightIndex>>15 & 1;
+	isBackFace = int(encodedPositionAndLightIndex >> 15 & 1u);
 
-	textureIndex = textureAndQuad & 65535;
-	int quadIndex = textureAndQuad >> 16;
+	textureIndex = int(textureAndQuad & 65535u);
+	uint quadIndex = textureAndQuad >> 16;
 
 	vec3 position = vec3(
 		encodedPositionAndLightIndex & 31,
@@ -106,10 +84,6 @@ void main() {
 	normal = quads[quadIndex].normal;
 
 	position += vec3(quads[quadIndex].corners[vertexID][0], quads[quadIndex].corners[vertexID][1], quads[quadIndex].corners[vertexID][2]);
-#ifdef ENTITY
-	// Offset by one to account for block position in chunk
-	position = (modelMatrix*vec4(position - vec3(1), 1)).xyz + vec3(1);
-#endif
 	position *= voxelSize;
 	position += vec3(chunks[chunkID].position.xyz - playerPositionInteger);
 	position -= playerPositionFraction;
@@ -120,6 +94,7 @@ void main() {
 	gl_Position = projectionMatrix*mvPos;
 	mvVertexPos = mvPos.xyz;
 	distanceForLodCheck = length(mvPos.xyz) + voxelSize;
-	uv = quads[quadIndex].cornerUV[vertexID]*voxelSize;
+	uv = quads[quadIndex].cornerUV[vertexID];
+	if(quads[quadIndex].preserveUV == 0u) uv *= float(voxelSize);
 	opaqueInLod = quads[quadIndex].opaqueInLod;
 }

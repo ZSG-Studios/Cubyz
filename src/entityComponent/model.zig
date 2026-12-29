@@ -1,5 +1,3 @@
-const std = @import("std");
-
 const main = @import("main");
 const chunk = main.chunk;
 const Entity = main.entity.Entity;
@@ -17,7 +15,6 @@ const Vec3f = vec.Vec3f;
 const NeverFailingAllocator = main.heap.NeverFailingAllocator;
 const EntityModel = main.entity_model.EntityModel;
 
-const c = @import("c");
 const Self = @This();
 
 pub var entityComponentID: main.entity.EntityComponentId = undefined;
@@ -52,6 +49,7 @@ pub const client = struct {
 		if (version != 0) return error.InvalidComponentVersion;
 
 		const entityModel = reader.readVarInt(u32) catch return error.UnreadableComponentData;
+		if (entityModel >= main.entity_model.entityModels.items.len) return error.UnreadableComponentData;
 
 		var ptr: *Component = undefined;
 		if (components.get(entity)) |p| {

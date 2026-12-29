@@ -10,8 +10,6 @@ const Vec2f = vec.Vec2f;
 const ListManaged = main.ListManaged;
 const NeverFailingAllocator = main.heap.NeverFailingAllocator;
 
-const c = @import("c");
-
 const Button = @import("components/Button.zig");
 const CheckBox = @import("components/CheckBox.zig");
 const ItemSlot = @import("components/ItemSlot.zig");
@@ -148,6 +146,8 @@ pub fn deinitWindowList() void {
 }
 
 pub fn init() void { // MARK: init()
+	hideGui = false;
+	reorderWindows = false;
 	inline for (@typeInfo(windowlist).@"struct".decl_names) |decl| {
 		const windowStruct = @field(windowlist, decl);
 		if (@hasDecl(windowStruct, "init")) {
@@ -168,13 +168,43 @@ pub fn init() void { // MARK: init()
 	gamepad_cursor.init();
 }
 
-pub fn deinit() void {
-	save();
-	gamepad_cursor.deinit();
+/// Close windows while their inventories and the local server are still available.
+pub fn closeAll() void {
+	selectedWindow = null;
+	modalWindow = null;
+	setSelectedTextInput(null);
+	hoveredItemSlot = null;
+	hoveredAWindow = false;
+	hideGui = false;
+	reorderWindows = false;
+	GuiWindow.cancelDrag();
 	for (openWindows.items) |window| {
 		window.onCloseFn();
+		window.rootComponent = null;
+		window.titleBar = null;
+		window.shiftClickableInventory = null;
 	}
 	openWindows.clearRetainingCapacity();
+
+	// Commands can be pending before the first frame or queued by close callbacks.
+	windowlist.chest.discardPendingInventory();
+	windowlist.connecting.deinit();
+	while (gui_command_queue.commands.popFront() != null) {}
+}
+
+/// Reload may skip the early close. Keep process-wide textures and pipelines alive.
+pub fn resetWorld() void {
+	closeAll();
+	inventory.deinit();
+	windowlist.chat.reset();
+	windowlist.notification.deinit();
+	windowlist.sign_editor.deinit();
+}
+
+pub fn deinit() void {
+	save();
+	closeAll();
+	gamepad_cursor.deinit();
 	GuiWindow.globalDeinit();
 	GuiComponent.BagSlot.globalDeinit();
 	Button.globalDeinit();
@@ -342,16 +372,6 @@ pub fn openWindowFromRef(window: *GuiWindow) void {
 	gui_command_queue.scheduleCommand(.{.action = .open, .window = window});
 }
 
-pub fn openModalWindow(id: []const u8) void {
-	for (windowList.items) |window| {
-		if (std.mem.eql(u8, window.id, id)) {
-			openModalWindowFromRef(window);
-			return;
-		}
-	}
-	std.log.err("Could not find window with id {s}.", .{id});
-}
-
 pub fn openModalWindowFromRef(window: *GuiWindow) void {
 	gui_command_queue.scheduleCommand(.{.action = .openModal, .window = window});
 }
@@ -377,14 +397,22 @@ pub fn toggleWindow(id: []const u8) void {
 	std.log.err("Could not find window with id {s}.", .{id});
 }
 
-pub fn openHud() void {
+pub fn beginWorld() void {
 	inventory.init();
+	hideGui = false;
+	reorderWindows = false;
+	windowlist.loading.show(.terrain);
+}
+
+pub fn openHud() void {
+	// Capturing the mouse releases menu buttons. Discard a held Cancel.
+	selectedWindow = null;
+	closeWindowFromRef(&windowlist.loading.window);
 	for (windowList.items) |window| {
 		if (window.isHud) {
 			openWindowFromRef(window);
 		}
 	}
-	reorderWindows = false;
 }
 
 pub fn openWindowCallback(comptime id: []const u8) main.callbacks.SimpleCallback {
@@ -495,6 +523,7 @@ pub const text_callbacks = struct {
 };
 
 pub fn mainButtonPressed(_: main.window.Key.Modifiers) void {
+	if (main.game.isLoading() and modalWindow != &windowlist.loading.window) return;
 	inventory.update();
 	selectedWindow = null;
 	setSelectedTextInput(null);
@@ -529,6 +558,7 @@ pub fn mainButtonPressed(_: main.window.Key.Modifiers) void {
 }
 
 pub fn mainButtonReleased(_: main.window.Key.Modifiers) void {
+	if (main.game.isLoading() and modalWindow != &windowlist.loading.window) return;
 	inventory.applyChanges(true);
 	const oldWindow = selectedWindow;
 	selectedWindow = null;
@@ -607,16 +637,10 @@ pub fn updateAndRenderGui(currentFrame: *graphics.vulkan.Frame) void {
 		if (!main.window.grabbed) {
 			const oldColor = draw.setColor(0x80000000);
 			defer draw.restoreColor(oldColor);
-			if (main.settings.launch_config.vulkanTestingMode) {
-				currentFrame.guiCommands.bindPipeline(currentFrame, GuiWindow.borderPipeline, graphics.draw.getScissor());
-				var uniforms: GuiWindow.BorderUniforms = undefined;
-				uniforms.effectLength = .{main.window.getWindowSize()[0]/6, main.window.getWindowSize()[1]/6};
-				draw.customShadedRect(currentFrame, uniforms, GuiWindow.borderPipeline, .{0, 0}, main.window.getWindowSize());
-			} else {
-				GuiWindow.borderPipeline.bind(draw.getScissor());
-				c.glUniform2f(GuiWindow.borderUniforms.effectLength, main.window.getWindowSize()[0]/6, main.window.getWindowSize()[1]/6);
-				draw.customShadedRectOpenGl(GuiWindow.borderUniforms, .{0, 0}, main.window.getWindowSize());
-			}
+			currentFrame.guiCommands.bindPipeline(currentFrame, GuiWindow.borderPipeline, graphics.draw.getScissor());
+			var uniforms: GuiWindow.BorderUniforms = undefined;
+			uniforms.effectLength = .{main.window.getWindowSize()[0]/6, main.window.getWindowSize()[1]/6};
+			draw.customShadedRect(currentFrame, uniforms, GuiWindow.borderPipeline, .{0, 0}, main.window.getWindowSize());
 		}
 		const oldScale = draw.setScale(scale);
 		defer draw.restoreScale(oldScale);
@@ -628,7 +652,7 @@ pub fn updateAndRenderGui(currentFrame: *graphics.vulkan.Frame) void {
 			}
 			window.render(currentFrame, mousePos);
 		}
-		inventory.render(currentFrame, mousePos);
+		if (!main.game.isLoading()) inventory.render(currentFrame, mousePos);
 	}
 	const oldScale = draw.setScale(scale);
 	defer draw.restoreScale(oldScale);
@@ -681,7 +705,11 @@ pub const inventory = struct { // MARK: inventory
 	}
 
 	pub fn deinit() void {
+		if (!initialized) return;
 		initialized = false;
+		recipeItem.deinit();
+		recipeItem = .null;
+		isCrafting = false;
 		carried.deinit(main.globalAllocator);
 		carriedItemSlot.deinit();
 		leftClickSlots.clearAndFree();
